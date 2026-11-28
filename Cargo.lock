@@ -581,6 +581,7 @@ dependencies = [
  "libc",
  "mesh-hardware",
  "mesh-protocol",
+ "mesh-scheduler",
  "prost",
  "rusqlite",
  "serde_json",
@@ -609,6 +610,14 @@ dependencies = [
  "protoc-bin-vendored",
  "tonic",
  "tonic-build",
+]
+
+[[package]]
+name = "mesh-scheduler"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

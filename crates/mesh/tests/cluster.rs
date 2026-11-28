@@ -15,6 +15,58 @@ const OPERATOR: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234567
 const WORKER: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd";
 
 #[test]
+fn lazily_submits_job_arrays_and_collects_retry_results() {
+    let mut cluster = Cluster::new();
+    cluster.worker("array");
+    cluster.wait_for_nodes(1);
+    let inputs: Vec<_> = (0..3)
+        .map(|index| {
+            let path = cluster.dir.join(format!("input-{index}.dat"));
+            fs::write(&path, index.to_string()).unwrap();
+            path
+        })
+        .collect();
+    let mut command = cluster.command();
+    command.args(["submit", "--array"]);
+    for input in &inputs {
+        command.arg(input);
+    }
+    let output = command
+        .args([
+            "--array-concurrency",
+            "2",
+            "--array-queue",
+            "2",
+            "--attempts",
+            "2",
+            "--",
+            "/bin/sh",
+            "-c",
+            "if test ! -e \"$1.retry\"; then touch \"$1.retry\"; exit 1; fi",
+            "sh",
+            "{input}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["array"]["total"], 3);
+    assert_eq!(result["array"]["succeeded"], 3);
+    assert_eq!(result["array"]["failed"], 0);
+    assert_eq!(result["array"]["retries"], 3);
+    for task in result["tasks"].as_array().unwrap() {
+        assert_eq!(task["attempts"], 2);
+        assert_eq!(task["jobs"].as_array().unwrap().len(), 2);
+        assert_eq!(task["jobs"][0]["state"], "failed");
+        assert_eq!(task["jobs"][1]["state"], "succeeded");
+    }
+}
+
+#[test]
 fn distributes_concurrent_submissions_and_captures_results() {
     let mut cluster = Cluster::new();
     cluster.worker("first");

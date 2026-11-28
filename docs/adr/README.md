@@ -6,5 +6,6 @@
 | [0002. Explicit execution compatibility](0002-explicit-execution-compatibility.md) | Accepted design |
 | [0003. Worker leases, attempt fencing, and native command retries](0003-native-job-leases.md) | Accepted |
 | [0004. Persist resource reservations with assignments](0004-resource-reservations.md) | Accepted |
+| [0005. Separate deterministic scheduling policy from orchestration](0005-policy-orchestration-boundary.md) | Accepted |
 
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.

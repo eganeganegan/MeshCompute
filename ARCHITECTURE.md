@@ -6,6 +6,7 @@
 | --- | --- |
 | `mesh` | Controller, SQLite state, worker daemon, subprocess execution, and operator CLI. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
+| `mesh-scheduler` | Deterministic heterogeneous scheduling policies, lazy job arrays, and a discrete-event simulator. |
 | `mesh-hardware` | Probe platform, CPU, memory, accelerators, executables, network, power, and thermal state. Run local calibration. |
 | `mesh-worker` | Expose local discovery as a versioned JSON record through `mesh-worker inspect`. |
 
@@ -39,3 +40,4 @@ flowchart TD
 Start with independent batch tasks. Measure dispatch latency, throughput, controller contention, artifact transfer, and scheduling quality before adding complexity. Collective communication and distributed numerical workloads require topology and failure semantics distinct from independent task dispatch. Keep the collective data plane off controller RPC paths.
 
 See the [ADRs](docs/adr/README.md) and [benchmark plan](docs/benchmarks/README.md).
+The [scheduling design](docs/design/scheduling.md) defines policy inputs, mathematical assumptions, array bounds, and simulator metrics.
