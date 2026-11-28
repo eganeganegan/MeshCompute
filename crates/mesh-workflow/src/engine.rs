@@ -16,6 +16,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     plan::{InputBinding, PlannedTask, WorkflowPlan},
+    ready::ReadyQueue,
     state::{
         ArtifactRecord, AttemptRecord, CANCEL_FILE, STATE_FILE, TaskProvenance, TaskStatus,
         WorkflowRunState, WorkflowStatus, now_ms,
@@ -57,10 +58,11 @@ struct CacheManifest {
     provenance: TaskProvenance,
 }
 
-pub fn execute(plan: WorkflowPlan, options: RunOptions) -> Result<WorkflowRunState> {
+pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRunState> {
     ensure!(options.max_parallel > 0, "max_parallel must be positive");
     fs::create_dir_all(&options.run_directory)
         .with_context(|| format!("creating {}", options.run_directory.display()))?;
+    options.run_directory = options.run_directory.canonicalize()?;
     fs::create_dir_all(options.run_directory.join("tasks"))?;
     fs::create_dir_all(options.run_directory.join("provenance"))?;
     let cancel_path = options.run_directory.join(CANCEL_FILE);
@@ -88,9 +90,14 @@ pub fn execute(plan: WorkflowPlan, options: RunOptions) -> Result<WorkflowRunSta
     state.save(&options.run_directory)?;
 
     let plan = Arc::new(plan);
+    let mut queue = ReadyQueue::new(&plan, |id| state.tasks[id].status.satisfies_dependency());
     let mut running = BTreeMap::<String, thread::JoinHandle<Result<TaskResult>>>::new();
+    let mut cancelled = false;
     loop {
-        if cancel_path.exists() {
+        let mut changed = false;
+        if !cancelled && cancel_path.exists() {
+            cancelled = true;
+            changed = true;
             for task in state.tasks.values_mut() {
                 if matches!(task.status, TaskStatus::Pending | TaskStatus::Ready) {
                     task.status = TaskStatus::Cancelled;
@@ -99,18 +106,11 @@ pub fn execute(plan: WorkflowPlan, options: RunOptions) -> Result<WorkflowRunSta
             }
         }
 
-        propagate_failures(&plan, &mut state);
-        discover_ready(&plan, &mut state);
-
-        let capacity = options.max_parallel.saturating_sub(running.len());
-        let ready = state
-            .tasks
-            .iter()
-            .filter(|(id, task)| task.status == TaskStatus::Ready && !running.contains_key(*id))
-            .map(|(id, _)| id.clone())
-            .take(capacity)
-            .collect::<Vec<_>>();
-        for id in ready {
+        while !cancelled && running.len() < options.max_parallel {
+            let Some(id) = queue.pop().map(str::to_owned) else {
+                break;
+            };
+            changed = true;
             state.tasks.get_mut(&id).expect("known task").status = TaskStatus::Running;
             let plan = Arc::clone(&plan);
             let run_directory = options.run_directory.clone();
@@ -130,56 +130,68 @@ pub fn execute(plan: WorkflowPlan, options: RunOptions) -> Result<WorkflowRunSta
                 }),
             );
         }
-        state.save(&options.run_directory)?;
+        if changed {
+            state.save(&options.run_directory)?;
+        }
 
         let finished = running
             .iter()
             .filter(|(_, handle)| handle.is_finished())
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
+        let completed = !finished.is_empty();
         for id in finished {
             let handle = running.remove(&id).expect("running task");
-            let result = match handle.join() {
-                Ok(Ok(result)) => result,
-                Ok(Err(error)) => {
-                    let task_state = state.tasks.get_mut(&id).expect("known task");
+            let task_state = state.tasks.get_mut(&id).expect("known task");
+            match handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("task execution thread panicked")))
+            {
+                Ok(result) => {
+                    task_state.status = result.status;
+                    task_state.attempts.extend(result.attempts);
+                    task_state.execution_signature = Some(result.signature);
+                    task_state.outputs = result.outputs;
+                    task_state.error = result.error;
+                    write_json_atomic(
+                        &options
+                            .run_directory
+                            .join("provenance")
+                            .join(format!("{}.json", safe_id(&result.id))),
+                        &result.provenance,
+                    )?;
+                }
+                Err(error) => {
                     task_state.status = if cancel_path.exists() {
                         TaskStatus::Cancelled
                     } else {
                         TaskStatus::Failed
                     };
                     task_state.error = Some(format!("{error:#}"));
-                    continue;
                 }
-                Err(_) => return Err(anyhow!("task {id:?} execution thread panicked")),
-            };
-            let task_state = state.tasks.get_mut(&id).expect("known task");
-            task_state.status = result.status;
-            task_state.attempts.extend(result.attempts);
-            task_state.execution_signature = Some(result.signature);
-            task_state.outputs = result.outputs;
-            task_state.error = result.error;
-            write_json_atomic(
-                &options
-                    .run_directory
-                    .join("provenance")
-                    .join(format!("{}.json", safe_id(&result.id))),
-                &result.provenance,
-            )?;
+            }
+            if !cancelled {
+                for (blocked, dependency) in queue.complete(&id, &task_state.status) {
+                    let blocked = state.tasks.get_mut(blocked).expect("known task");
+                    blocked.status = TaskStatus::Blocked;
+                    blocked.error = Some(format!(
+                        "dependency {dependency:?} did not complete successfully"
+                    ));
+                }
+            }
+        }
+        if completed {
+            state.save(&options.run_directory)?;
         }
 
-        let terminal = state.tasks.values().all(|task| {
-            matches!(
-                task.status,
-                TaskStatus::Succeeded
-                    | TaskStatus::Cached
-                    | TaskStatus::Skipped
-                    | TaskStatus::Failed
-                    | TaskStatus::Blocked
-                    | TaskStatus::Cancelled
-            )
-        });
-        if terminal && running.is_empty() {
+        if running.is_empty() && (cancelled || !queue.has_ready()) {
+            ensure!(
+                state
+                    .tasks
+                    .values()
+                    .all(|task| task.status.satisfies_dependency() || task.status.is_failure()),
+                "workflow scheduler stalled"
+            );
             state.status = if state
                 .tasks
                 .values()
@@ -194,7 +206,9 @@ pub fn execute(plan: WorkflowPlan, options: RunOptions) -> Result<WorkflowRunSta
             state.save(&options.run_directory)?;
             return Ok(state);
         }
-        thread::sleep(Duration::from_millis(25));
+        if !completed {
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
@@ -213,20 +227,27 @@ fn recover_state(
     current_inputs: &BTreeMap<String, ArtifactRecord>,
     state: &mut WorkflowRunState,
 ) -> Result<()> {
-    let workflow_inputs_changed = state.input_artifacts.len() != current_inputs.len()
-        || current_inputs.iter().any(|(name, artifact)| {
+    let changed_inputs = current_inputs
+        .iter()
+        .filter(|(name, artifact)| {
             state
                 .input_artifacts
-                .get(name)
+                .get(*name)
                 .is_none_or(|previous| previous.digest != artifact.digest)
-        });
+        })
+        .map(|(name, _)| name)
+        .collect::<BTreeSet<_>>();
     let mut invalid = BTreeSet::new();
     for (id, task) in &plan.tasks {
         let previous = state
             .tasks
             .get_mut(id)
             .with_context(|| format!("run state is missing task {id:?}"))?;
-        let valid = !workflow_inputs_changed
+        let inputs_changed = task.inputs.values().any(|input| match input {
+            InputBinding::Workflow { artifact } => changed_inputs.contains(artifact),
+            InputBinding::Task { .. } => false,
+        });
+        let valid = !inputs_changed
             && matches!(previous.status, TaskStatus::Succeeded | TaskStatus::Cached)
             && outputs_valid(&previous.outputs, run_directory)?;
         if valid || previous.status == TaskStatus::Skipped {
@@ -265,49 +286,6 @@ fn recover_state(
     Ok(())
 }
 
-fn discover_ready(plan: &WorkflowPlan, state: &mut WorkflowRunState) {
-    for (id, task) in &plan.tasks {
-        let current = &state.tasks[id].status;
-        if *current != TaskStatus::Pending {
-            continue;
-        }
-        if task
-            .dependencies
-            .iter()
-            .all(|dependency| state.tasks[dependency].status.satisfies_dependency())
-        {
-            state.tasks.get_mut(id).expect("known task").status = TaskStatus::Ready;
-        }
-    }
-}
-
-fn propagate_failures(plan: &WorkflowPlan, state: &mut WorkflowRunState) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (id, task) in &plan.tasks {
-            if !matches!(
-                state.tasks[id].status,
-                TaskStatus::Pending | TaskStatus::Ready
-            ) {
-                continue;
-            }
-            let failed = task
-                .dependencies
-                .iter()
-                .find(|dependency| state.tasks[*dependency].status.is_failure());
-            if let Some(dependency) = failed {
-                let current = state.tasks.get_mut(id).expect("known task");
-                current.status = TaskStatus::Blocked;
-                current.error = Some(format!(
-                    "dependency {dependency:?} did not complete successfully"
-                ));
-                changed = true;
-            }
-        }
-    }
-}
-
 fn run_task(
     plan: &WorkflowPlan,
     id: &str,
@@ -325,9 +303,9 @@ fn run_task(
 
     if task.definition.cache.enabled {
         if let Some(cache) = cache_directory {
-            if let Some((outputs, provenance)) =
-                restore_cache(task, &work_directory, cache, &signature)?
-            {
+            if restore_cache(task, &work_directory, cache, &signature)? {
+                let outputs = collect_outputs(task, run_directory, &work_directory)?;
+                let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
                 return Ok(TaskResult {
                     id: id.to_owned(),
                     status: TaskStatus::Cached,
@@ -430,7 +408,8 @@ fn run_task(
             error: Some(error),
             checkpoint,
         });
-        if !retryable || attempt == task.definition.retry.max_attempts {
+        let cancel_path = run_directory.join(CANCEL_FILE);
+        if !retryable || attempt == task.definition.retry.max_attempts || cancel_path.exists() {
             break;
         }
         let shift = attempt.saturating_sub(1).min(31);
@@ -440,7 +419,18 @@ fn run_task(
             .initial_backoff_ms
             .saturating_mul(1u64 << shift)
             .min(task.definition.retry.max_backoff_ms);
-        thread::sleep(Duration::from_millis(delay));
+        let backoff = std::time::Instant::now();
+        let delay = Duration::from_millis(delay);
+        while backoff.elapsed() < delay && !cancel_path.exists() {
+            thread::sleep(
+                delay
+                    .saturating_sub(backoff.elapsed())
+                    .min(Duration::from_millis(50)),
+            );
+        }
+        if cancel_path.exists() {
+            break;
+        }
     }
     let outputs = BTreeMap::new();
     let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
@@ -552,6 +542,9 @@ fn stage_inputs(
         fs::create_dir_all(&destination)?;
         for source_task in &gather.tasks {
             let source = &plan.tasks[source_task];
+            if !source.enabled {
+                continue;
+            }
             let output_path = &source.definition.outputs[&gather.output];
             let path = run_directory
                 .join("tasks")
@@ -622,9 +615,10 @@ fn execution_signature(
     input_hashes: &BTreeMap<String, String>,
 ) -> Result<String> {
     let material = json!({
-        "signature_version": 1,
+        "signature_version": 2,
         "workflow_definition_hash": plan.workflow_hash,
         "task_definition": task.definition,
+        "task_instance": task.id,
         "task_parameters": task.parameters,
         "workflow_parameters": plan.workflow.parameters,
         "input_artifact_hashes": input_hashes,
@@ -712,32 +706,41 @@ fn restore_cache(
     work_directory: &Path,
     cache_directory: &Path,
     signature: &str,
-) -> Result<Option<(BTreeMap<String, ArtifactRecord>, TaskProvenance)>> {
+) -> Result<bool> {
     let entry = cache_directory.join(signature.trim_start_matches("sha256:"));
     let manifest_path = entry.join("manifest.json");
     if !manifest_path.exists() {
-        return Ok(None);
+        return Ok(false);
     }
-    let manifest: CacheManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let Ok(manifest) = serde_json::from_slice::<CacheManifest>(&fs::read(&manifest_path)?) else {
+        return Ok(false);
+    };
     if manifest.signature != signature {
-        return Ok(None);
+        return Ok(false);
     }
-    for (name, relative) in &task.definition.outputs {
+    for name in task.definition.outputs.keys() {
         let cached = entry.join("outputs").join(safe_id(name));
         if !cached.exists() {
-            return Ok(None);
+            return Ok(false);
         }
-        copy_artifact(&cached, &work_directory.join(relative))?;
-        let current = artifact_record(&work_directory.join(relative), relative)?;
+        let Ok((digest, size)) = hash_path(&cached) else {
+            return Ok(false);
+        };
         if manifest
             .outputs
             .get(name)
-            .is_none_or(|record| record.digest != current.digest)
+            .is_none_or(|record| record.digest != digest || record.size != size)
         {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    Ok(Some((manifest.outputs, manifest.provenance)))
+    for (name, relative) in &task.definition.outputs {
+        copy_artifact(
+            &entry.join("outputs").join(safe_id(name)),
+            &work_directory.join(relative),
+        )?;
+    }
+    Ok(true)
 }
 
 fn publish_cache(
@@ -925,11 +928,10 @@ fn expand(
     work_directory: &Path,
 ) -> Result<String> {
     let mut expanded = value.to_owned();
-    for (name, parameter) in plan
-        .workflow
+    for (name, parameter) in task
         .parameters
         .iter()
-        .chain(task.parameters.iter())
+        .chain(plan.workflow.parameters.iter())
     {
         let value = match parameter {
             Value::String(value) => value.clone(),
@@ -959,7 +961,7 @@ fn expand(
     Ok(expanded)
 }
 
-fn safe_id(value: &str) -> String {
+pub(crate) fn safe_id(value: &str) -> String {
     value
         .chars()
         .map(|character| {

@@ -52,6 +52,7 @@ impl WorkflowPlan {
         let workflow_hash = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
         let source_directory = source_path
             .parent()
+            .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .canonicalize()
             .with_context(|| {
@@ -165,6 +166,13 @@ impl WorkflowPlan {
                 );
             }
         }
+        let mut directories = BTreeMap::new();
+        for id in tasks.keys() {
+            let directory = crate::engine::safe_id(id).to_ascii_lowercase();
+            if let Some(previous) = directories.insert(directory, id) {
+                bail!("task instances {previous:?} and {id:?} collide on disk");
+            }
+        }
         let topological_order = topological_order(&tasks)?;
         Ok(Self {
             workflow,
@@ -224,7 +232,8 @@ fn validate_workflow_shape(workflow: &Workflow) -> Result<()> {
             validate_relative(destination)
                 .with_context(|| format!("task {task_id:?} input destination"))?;
         }
-        for output in task.outputs.values() {
+        for (name, output) in &task.outputs {
+            validate_identifier("output", name)?;
             validate_relative(output).with_context(|| format!("task {task_id:?} output"))?;
         }
         if let Some(scatter) = &task.scatter {
@@ -440,7 +449,10 @@ fn topological_order(tasks: &BTreeMap<String, PlannedTask>) -> Result<Vec<String
 }
 
 fn validate_identifier(kind: &str, value: &str) -> Result<()> {
-    ensure!(!value.is_empty(), "{kind} identifier is empty");
+    ensure!(
+        !value.is_empty() && !matches!(value, "." | ".."),
+        "invalid {kind} identifier {value:?}"
+    );
     ensure!(
         value
             .bytes()

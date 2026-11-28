@@ -24,7 +24,7 @@ Artifact references use `workflow:NAME` or `task:TASK:OUTPUT`. Input keys and ou
 - `${output.NAME}` for a declared output path;
 - `${checkpoint}` for a configured checkpoint path.
 
-Scatter defines one parameter dimension. `sweep` defines any number of dimensions and expands their Cartesian product. When a consumer and producer share expansion parameters, an artifact reference binds the matching producer instance. A gather explicitly fans in every instance of one named output under its `into` directory.
+Scatter defines one parameter dimension. `sweep` defines any number of dimensions and expands their Cartesian product. When a consumer and producer share expansion parameters, an artifact reference binds the matching producer instance. A gather collects the named output from each enabled producer instance into a separate subdirectory under `into`.
 
 Conditions compare a workflow or expanded task parameter for equality. A false condition records the task as skipped. Retry policies bound attempts, exponential backoff, retryable exit codes, and worker-launch errors. A checkpoint declares its path, format, portability, interval metadata, and optional resume command. The native task is responsible for writing a consistent checkpoint; a retry uses the resume command when the checkpoint exists.
 
@@ -48,11 +48,13 @@ Do not enable caching for a task that reads the clock, network, mutable database
 
 ## Validation and performance
 
-Run the workspace checks from `CONTRIBUTING.md` plus all example validations. The synthetic benchmark measures plan validation/expansion and dependency-ready discovery without subprocess time:
+Run the workspace checks from `CONTRIBUTING.md` and validate the example definitions. The synthetic benchmark measures plan validation and expansion separately from the same ready queue used in execution. Each task completion updates only its immediate dependants. A failed task follows the same edges to block its descendants.
 
 ```sh
 cargo run --locked --release -p mesh-workflow -- benchmark --tasks 10000 --width 100 \
   > /tmp/mesh-workflow-benchmark.json
+cargo run --locked --release -p mesh-workflow -- benchmark --tasks 80 --width 8 --execute \
+  > /tmp/mesh-workflow-execution-benchmark.json
 ```
 
-Record the source revision, command, JSON output, compiler, operating system, CPU, memory, and power state. The result is scheduler overhead on a synthetic layered DAG, not distributed dispatch throughput.
+The execution benchmark adds native process launch and polling, log and provenance creation, and durable state writes. It runs the binary's version command for each task in a fresh temporary directory. Record the source revision, command, JSON output, compiler, operating system, CPU, memory, filesystem, and power state.

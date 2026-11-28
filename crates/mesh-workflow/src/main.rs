@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     io::Write,
     path::{Path, PathBuf},
@@ -10,7 +10,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use mesh_workflow::{
     BackendConstraints, CachePolicy, ResourceRequest, RetryPolicy, RunOptions, Task, Workflow,
-    WorkflowPlan, WorkflowRunState, execute, request_cancellation, validate_workflow,
+    WorkflowPlan, WorkflowRunState, benchmark_dependencies, execute, request_cancellation,
+    validate_workflow,
 };
 use serde_json::json;
 
@@ -20,7 +21,7 @@ const HELP: &str = "Usage:
   mesh-workflow inspect RUN_DIR
   mesh-workflow cancel RUN_DIR
   mesh-workflow visualize WORKFLOW.yaml [--format dot|mermaid]
-  mesh-workflow benchmark [--tasks N] [--width N]
+  mesh-workflow benchmark [--tasks N] [--width N] [--execute]
   mesh-workflow --version";
 
 fn main() -> ExitCode {
@@ -132,6 +133,13 @@ fn run() -> Result<bool> {
 }
 
 fn benchmark(mut arguments: Vec<String>) -> Result<bool> {
+    let measure_execution = arguments
+        .iter()
+        .position(|argument| argument == "--execute")
+        .is_some_and(|index| {
+            arguments.remove(index);
+            true
+        });
     let task_count = take_value(&mut arguments, "--tasks")?
         .map(|value| value.parse::<usize>().context("invalid --tasks"))
         .transpose()?
@@ -153,49 +161,66 @@ fn benchmark(mut arguments: Vec<String>) -> Result<bool> {
         (1..=task_count).contains(&width),
         "--width must be between 1 and task count"
     );
-    let workflow = synthetic_workflow(task_count, width);
+    ensure!(
+        !measure_execution || task_count <= 1000,
+        "--execute supports up to 1000 tasks"
+    );
+    let executable = if measure_execution {
+        env::current_exe()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("benchmark executable path is not UTF-8"))?
+    } else {
+        "mesh-workflow".to_owned()
+    };
+    let workflow = synthetic_workflow(task_count, width, &executable);
     let source = env::current_dir()?.join("synthetic-workflow.yaml");
     let started = Instant::now();
     let plan = WorkflowPlan::build(workflow, &source)?;
     let validation_ns = started.elapsed().as_nanos();
     let started = Instant::now();
-    let mut completed = BTreeSet::new();
-    let mut scheduling_passes = 0u64;
-    while completed.len() < plan.tasks.len() {
-        let ready = plan
-            .tasks
-            .iter()
-            .filter(|(id, task)| {
-                !completed.contains(*id)
-                    && task
-                        .dependencies
-                        .iter()
-                        .all(|dependency| completed.contains(dependency))
-            })
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        ensure!(!ready.is_empty(), "synthetic benchmark stalled");
-        completed.extend(ready);
-        scheduling_passes += 1;
-    }
+    let completed = benchmark_dependencies(&plan);
     let scheduling_ns = started.elapsed().as_nanos();
+    ensure!(completed == task_count, "synthetic benchmark stalled");
+    let edges = plan
+        .tasks
+        .values()
+        .map(|task| task.dependencies.len())
+        .sum::<usize>();
+    let execution_parallelism = width.min(8);
+    let execution_ns = if measure_execution {
+        let directory = tempfile::tempdir()?;
+        let mut options = RunOptions::new(directory.path().to_owned());
+        options.max_parallel = execution_parallelism;
+        let started = Instant::now();
+        let state = execute(plan, options)?;
+        let elapsed = started.elapsed().as_nanos();
+        ensure!(
+            state.status == mesh_workflow::WorkflowStatus::Succeeded,
+            "synthetic execution failed"
+        );
+        Some(elapsed)
+    } else {
+        None
+    };
     print_json(&json!({
-        "benchmark_version": 1,
+        "benchmark_version": 2,
         "runtime_version": env!("CARGO_PKG_VERSION"),
         "os": env::consts::OS,
         "architecture": env::consts::ARCH,
         "tasks": task_count,
         "width": width,
-        "edges": plan.tasks.values().map(|task| task.dependencies.len()).sum::<usize>(),
+        "edges": edges,
         "validation_and_expansion_ns": validation_ns,
         "dependency_scheduling_ns": scheduling_ns,
-        "scheduling_passes": scheduling_passes,
+        "execution_ns": execution_ns,
+        "execution_parallelism": measure_execution.then_some(execution_parallelism),
         "tasks_per_scheduling_second": if scheduling_ns == 0 { 0.0 } else { task_count as f64 * 1_000_000_000.0 / scheduling_ns as f64 },
     }))?;
     Ok(true)
 }
 
-fn synthetic_workflow(task_count: usize, width: usize) -> Workflow {
+fn synthetic_workflow(task_count: usize, width: usize, executable: &str) -> Workflow {
     let mut tasks = BTreeMap::new();
     for index in 0..task_count {
         let dependencies = if index < width {
@@ -206,7 +231,7 @@ fn synthetic_workflow(task_count: usize, width: usize) -> Workflow {
         tasks.insert(
             format!("task-{index}"),
             Task {
-                command: vec!["true".into()],
+                command: vec![executable.into(), "--version".into()],
                 executable_version: None,
                 seed: None,
                 dependencies,

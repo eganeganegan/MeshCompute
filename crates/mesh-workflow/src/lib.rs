@@ -2,11 +2,13 @@
 
 mod engine;
 mod plan;
+mod ready;
 mod spec;
 mod state;
 
 pub use engine::{RunOptions, execute, request_cancellation};
 pub use plan::{GatherBinding, InputBinding, PlannedTask, WorkflowPlan};
+pub use ready::benchmark_dependencies;
 pub use spec::{
     BackendConstraints, CachePolicy, CheckpointPolicy, Condition, Gather, InputArtifact,
     ResourceRequest, RetryPolicy, Scatter, Task, Workflow,
