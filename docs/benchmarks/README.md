@@ -91,3 +91,17 @@ cargo build --locked --release -p mesh
 Retain the JSON, source revision, Rust version, seeds, task count, and scheduling model version. The report includes makespan, CPU utilization, Jain fairness, throughput, starvation, mean wait, failures, and simulated scheduling overhead. These deterministic model results are regression data, not measurements of controller or worker throughput.
 
 Run the [fault injection harness](../design/fault-tolerance.md#validation-and-measurement) to measure recovery latency, lost application steps, and completion rates for controlled failures.
+
+## Workflow DAG overhead
+
+Build the workflow binary once in release mode, then measure validation, graph expansion, and dynamic dependency scheduling separately from subprocess execution:
+
+```sh
+cargo build --locked --release -p mesh-workflow
+./target/release/mesh-workflow benchmark --tasks 10000 --width 100 \
+  > /tmp/mesh-workflow-dag-10000.json
+./target/release/mesh-workflow benchmark --tasks 100000 --width 1000 \
+  > /tmp/mesh-workflow-dag-100000.json
+```
+
+Retain the JSON, source revision, compiler, OS, CPU, memory, power mode, task and edge counts, graph width, and exact command. The benchmark uses layered synthetic DAGs, reports validation/expansion time and dependency-ready discovery time, and performs no process or artifact I/O. It therefore measures engine overhead rather than end-to-end workload throughput.

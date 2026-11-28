@@ -1,0 +1,35 @@
+version: "1"
+name: monte-carlo-parameter-sweep
+parameters:
+  samples: 20000
+inputs:
+  workloads:
+    path: workloads.py
+tasks:
+  simulate:
+    command: [python3, "${input.workloads.py}", monte-carlo, --seed, "${param.seed}", --samples, "${param.samples}", --output, "${output.result}"]
+    executable_version: python3-stdlib-v1
+    seed: 20261128
+    inputs:
+      workloads.py: workflow:workloads
+    outputs:
+      result: result.json
+    sweep:
+      seed: [11, 29, 47, 71, 101]
+    cache:
+      enabled: true
+      deterministic: true
+  summarize:
+    command: [python3, "${input.workloads.py}", summarize, --results, results, --output, "${output.summary}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+    outputs:
+      summary: summary.json
+    gather:
+      task: simulate
+      output: result
+      into: results
+    cache:
+      enabled: true
+      deterministic: true

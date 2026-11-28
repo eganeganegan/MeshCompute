@@ -4,6 +4,7 @@
 
 ### Added
 
+- A versioned general-purpose YAML DAG engine with scatter/gather, parameter sweeps, conditions, retries, checkpoints, durable recovery, provenance, explicit result caching, CLI inspection and visualization, five runnable workflow examples, and a scheduling scalability benchmark.
 - Per-attempt execution leases and execution IDs, worker health and drain states, fenced report receipts, and crash recovery with persisted retry backoff.
 - Periodic verified application checkpoints with native resume commands and explicit portability rules.
 - Worker drain, restore, and removal commands, graceful signal handling, optional low-battery draining, and a process fault-injection harness.

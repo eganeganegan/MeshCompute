@@ -1,0 +1,36 @@
+version: "1"
+name: distributed-numerical-integration
+parameters:
+  segments: 8
+  steps: 10000
+inputs:
+  workloads:
+    path: workloads.py
+tasks:
+  integrate-segment:
+    command: [python3, "${input.workloads.py}", integrate, --segment, "${param.segment}", --segments, "${param.segments}", --steps, "${param.steps}", --output, "${output.partial}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+    outputs:
+      partial: partial.json
+    scatter:
+      parameter: segment
+      values: [0, 1, 2, 3, 4, 5, 6, 7]
+    cache:
+      enabled: true
+      deterministic: true
+  reduce:
+    command: [python3, "${input.workloads.py}", reduce-integral, --partials, partials, --output, "${output.integral}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+    outputs:
+      integral: integral.json
+    gather:
+      task: integrate-segment
+      output: partial
+      into: partials
+    cache:
+      enabled: true
+      deterministic: true

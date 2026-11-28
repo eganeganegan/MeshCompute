@@ -1,0 +1,42 @@
+version: "1"
+name: scientific-dataset-preprocessing
+parameters:
+  minimum: 0.5
+  publish: true
+inputs:
+  workloads:
+    path: workloads.py
+  datasets:
+    path: data/datasets
+tasks:
+  preprocess:
+    command: [python3, "${input.workloads.py}", preprocess, --datasets, "${input.datasets}", --name, "${param.dataset}", --minimum, "${param.minimum}", --output, "${output.part}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+      datasets: workflow:datasets
+    outputs:
+      part: part.csv
+    scatter:
+      parameter: dataset
+      values: [experiment-a.csv, experiment-b.csv, experiment-c.csv]
+    cache:
+      enabled: true
+      deterministic: true
+  combine:
+    command: [python3, "${input.workloads.py}", combine, --parts, parts, --output, "${output.dataset}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+    outputs:
+      dataset: prepared.csv
+    gather:
+      task: preprocess
+      output: part
+      into: parts
+    when:
+      parameter: publish
+      equals: true
+    cache:
+      enabled: true
+      deterministic: true
