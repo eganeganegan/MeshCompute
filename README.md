@@ -39,6 +39,17 @@ mesh submit --requires gromacs -- gmx --version
 
 Use the [hardware and resources guide](docs/design/hardware-resources.md) for inventory, worker concurrency, calibration, and Linux enforcement.
 
+## Scheduling and job arrays
+
+The policy library provides FIFO, round-robin, weighted round-robin, least-loaded, resource-aware bin packing, earliest predicted completion, priority, conservative backfilling, and aging. Compare them with a deterministic discrete-event workload:
+
+```sh
+mesh scheduler compare --seed 7 --workload-seed 1 --tasks 10000
+mesh submit --array inputs/*.dat --array-concurrency 32 --attempts 3 -- program '{input}'
+```
+
+Array members are materialized lazily with bounded concurrency and reported individually. See the [scheduling design](docs/design/scheduling.md) for policy assumptions, simulator metrics, and array lifecycle details.
+
 ## Development
 
 ```sh

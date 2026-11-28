@@ -1,0 +1,14 @@
+[package]
+name = "mesh-scheduler"
+description = "Deterministic heterogeneous scheduling policies and simulator for MeshCompute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true
