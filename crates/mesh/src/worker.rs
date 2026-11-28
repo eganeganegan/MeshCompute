@@ -1,11 +1,12 @@
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
+    future::Future,
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result};
@@ -32,6 +33,11 @@ use crate::{
 const INITIAL_DELAY: Duration = Duration::from_millis(250);
 const LEASE_MARGIN: Duration = Duration::from_millis(500);
 
+mod checkpoint;
+
+use checkpoint::{publish_checkpoints, resume_from_checkpoint};
+use execution::Deadline;
+
 pub struct Options {
     pub address: String,
     pub ca: Option<PathBuf>,
@@ -50,6 +56,8 @@ pub struct Options {
     pub cache_dir: PathBuf,
     pub cache_capacity: u64,
     pub artifact_compression: Compression,
+    pub drain_grace: Duration,
+    pub drain_battery_percent: Option<u8>,
 }
 
 struct Worker {
@@ -62,16 +70,28 @@ struct Worker {
     registered: bool,
     running: BTreeMap<(u64, u32), Running>,
     pending: BTreeMap<(u64, u32), ReportRequest>,
+    reporting: Option<InFlightReport>,
     max_concurrency: usize,
     cgroup_root: Option<PathBuf>,
     calibration: Option<Calibration>,
     activity: Arc<artifact_transfer::Activity>,
     network: Option<(u64, u64)>,
     garbage_at: Instant,
+    stopping: bool,
+    drain_grace: Duration,
+    drain_battery_percent: Option<u8>,
+    battery_stop_at: Option<Instant>,
+    sample_power_at: Instant,
+}
+
+struct InFlightReport {
+    key: (u64, u32),
+    response: JoinHandle<std::result::Result<Ack, Status>>,
 }
 
 struct Running {
-    lease: watch::Sender<Option<Instant>>,
+    lease: watch::Sender<Option<Deadline>>,
+    execution_id: Vec<u8>,
     process: JoinHandle<ReportRequest>,
 }
 
@@ -118,30 +138,50 @@ pub async fn start(options: Options) -> Result<()> {
             }),
             name: options.name,
             capabilities: Some(caps),
+            recovery_protocol: 1,
         },
         registered: false,
         running: BTreeMap::new(),
         pending: BTreeMap::new(),
+        reporting: None,
         max_concurrency,
         cgroup_root: options.cgroup_root,
         calibration,
         activity: Arc::default(),
         network: None,
         garbage_at: Instant::now() + Duration::from_secs(300),
+        stopping: false,
+        drain_grace: options.drain_grace,
+        drain_battery_percent: options.drain_battery_percent,
+        battery_stop_at: None,
+        sample_power_at: Instant::now(),
     };
 
     let stop = shutdown();
     tokio::pin!(stop);
     let mut delay = Duration::ZERO;
     let mut backoff = INITIAL_DELAY;
+    let mut stop_at = None;
     let outcome = loop {
-        tokio::select! {
-            () = &mut stop => break Ok(()),
-            () = sleep(delay) => {},
+        if let Some(deadline) = stop_at {
+            if worker.running.is_empty() && worker.pending.is_empty() {
+                break Ok(());
+            }
+            if Instant::now() >= deadline {
+                worker.stop_running();
+            }
+            if Instant::now() >= deadline + Duration::from_secs(3) {
+                break Ok(());
+            }
         }
         let step = tokio::select! {
-            () = &mut stop => break Ok(()),
-            step = worker.step() => step,
+            () = &mut stop, if stop_at.is_none() => {
+                worker.stopping = true;
+                stop_at = Some(Instant::now() + worker.drain_grace);
+                delay = Duration::ZERO;
+                continue;
+            }
+            step = async { sleep(delay).await; worker.step().await } => step,
         };
         match step {
             Ok(next) => {
@@ -163,6 +203,12 @@ pub async fn start(options: Options) -> Result<()> {
                 if error.code() == Code::FailedPrecondition {
                     worker.stop_running();
                     worker.registered = false;
+                    worker
+                        .registration
+                        .credentials
+                        .as_mut()
+                        .expect("local credentials")
+                        .session = random::<16>()?.to_vec();
                 }
                 delay = backoff;
                 backoff = (backoff * 2).min(Duration::from_secs(2));
@@ -170,8 +216,17 @@ pub async fn start(options: Options) -> Result<()> {
         }
     };
     worker.stop_running();
+    if let Some(reporting) = worker.reporting.take() {
+        reporting.response.abort();
+    }
     for running in worker.running.into_values() {
-        let _ = running.process.await;
+        let mut process = running.process;
+        if tokio::time::timeout(Duration::from_secs(1), &mut process)
+            .await
+            .is_err()
+        {
+            process.abort();
+        }
     }
     let request = DisconnectRequest {
         credentials: worker.registration.credentials.clone(),
@@ -186,7 +241,14 @@ pub async fn start(options: Options) -> Result<()> {
 impl Worker {
     #[allow(clippy::result_large_err)]
     async fn step(&mut self) -> std::result::Result<Duration, Status> {
+        self.sample_power().await;
         let credentials = self.registration.credentials.clone();
+        let known = self
+            .running
+            .keys()
+            .chain(self.pending.keys())
+            .map(|&(job_id, attempt)| Attempt { job_id, attempt })
+            .collect::<Vec<_>>();
         if self.network.is_none() && !self.registered {
             self.network = Some(self.network_calibration().await.unwrap_or_default());
         }
@@ -224,12 +286,15 @@ impl Worker {
                 .map_err(|_| Status::internal("serializing calibration"))?;
         }
         let now = Instant::now();
+        let wall = SystemTime::now();
         let lease = if self.registered {
             rpc(self.client.heartbeat(authenticated(
                 &self.token,
                 HeartbeatRequest {
                     credentials: credentials.clone(),
                     cache: Some(cache),
+                    known: known.clone(),
+                    draining: self.stopping || self.battery_stop_at.is_some(),
                 },
             )))
             .await?
@@ -261,13 +326,16 @@ impl Worker {
                 "invalid lease returned by controller",
             ));
         }
-        let deadline = now + ttl - LEASE_MARGIN;
+        let deadline = Deadline::new(now, wall, ttl - LEASE_MARGIN);
 
         let mut finished = Vec::new();
         let legacy_cancellation =
             lease.cancellations.is_empty() && lease.cancel_requested && self.running.len() == 1;
         for (&key, running) in &self.running {
-            if legacy_cancellation
+            if running.lease.borrow().is_some_and(Deadline::expired)
+                || (lease.recovery_protocol >= 1
+                    && !lease.active.iter().any(|a| (a.job_id, a.attempt) == key))
+                || legacy_cancellation
                 || lease
                     .cancellations
                     .iter()
@@ -283,31 +351,66 @@ impl Worker {
         }
         for key in finished {
             let running = self.running.remove(&key).expect("finished assignment");
-            let mut report = running.process.await.unwrap_or_else(|error| ReportRequest {
-                job_id: key.0,
-                attempt: key.1,
-                result: Some(ResultSummary {
-                    error: format!("execution task stopped: {error}"),
-                    ..Default::default()
-                }),
-                logs: Some(JobLogs::default()),
-                credentials: None,
-                outputs: Vec::new(),
-                execution_metadata: None,
-                result_manifest: None,
+            let mut report = running.process.await.unwrap_or_else(|error| {
+                failed_report(
+                    key,
+                    &format!("execution task stopped: {error}"),
+                    FailureClass::WorkerError,
+                )
             });
+            report.execution_id = running.execution_id;
             report.credentials = credentials.clone();
             self.pending.insert(key, report);
         }
 
-        if let Some((&key, report)) = self.pending.first_key_value() {
-            match rpc(self
-                .client
-                .report(authenticated(&self.token, report.clone())))
-            .await
-            {
+        let next_report = self
+            .reporting
+            .as_ref()
+            .map(|report| report.key)
+            .or_else(|| self.pending.first_key_value().map(|(key, _)| *key));
+        if let Some(key) = next_report {
+            let report = self.pending.get(&key).expect("pending report");
+            let reporting = self.reporting.get_or_insert_with(|| {
+                let mut client = self.client.clone();
+                let request = authenticated(&self.token, report.clone());
+                InFlightReport {
+                    key,
+                    response: tokio::spawn(async move {
+                        verification_rpc(client.report(request)).await
+                    }),
+                }
+            });
+            if !reporting.response.is_finished() {
+                return Ok(INITIAL_DELAY.min(heartbeat));
+            }
+            let sent = self
+                .reporting
+                .take()
+                .expect("finished report")
+                .response
+                .await
+                .map_err(|_| Status::internal("report task stopped"))?;
+            match sent {
                 Ok(_) => {}
                 Err(error) if error.code() == Code::FailedPrecondition => {}
+                Err(error)
+                    if matches!(error.code(), Code::DataLoss | Code::NotFound)
+                        && (!report.outputs.is_empty()
+                            || report.execution_metadata.is_some()
+                            || report.result_manifest.is_some()) =>
+                {
+                    let mut report = report.clone();
+                    report.outputs.clear();
+                    report.execution_metadata = None;
+                    report.result_manifest = None;
+                    append_error(
+                        &mut report,
+                        "controller could not verify published results",
+                        FailureClass::Integrity,
+                    );
+                    self.pending.insert(key, report);
+                    return Ok(INITIAL_DELAY.min(heartbeat));
+                }
                 Err(error) => return Err(error),
             }
             self.pending.remove(&key);
@@ -318,43 +421,93 @@ impl Worker {
             .running
             .values()
             .any(|job| job.lease.borrow().is_none());
-        if !draining && self.running.len() < self.max_concurrency {
-            let known = self
-                .running
-                .keys()
-                .map(|&(job_id, attempt)| Attempt { job_id, attempt })
-                .collect();
+        if !draining
+            && !self.stopping
+            && self.battery_stop_at.is_none()
+            && !lease.draining
+            && self.running.len() < self.max_concurrency
+        {
             let request = AcquireRequest {
-                credentials,
+                credentials: credentials.clone(),
                 known,
                 multi_slot: true,
             };
+            let acquire_now = Instant::now();
+            let acquire_wall = SystemTime::now();
             let assignment = rpc(self.client.acquire(authenticated(&self.token, request))).await?;
             if let Some(task) = assignment.task {
-                if task.argv.first().is_none_or(String::is_empty) {
+                if task.argv.first().is_none_or(String::is_empty)
+                    || (lease.recovery_protocol >= 1 && task.execution_id.len() != 16)
+                {
                     return Err(Status::invalid_argument(
-                        "controller returned an empty command",
+                        "controller returned an invalid assignment",
                     ));
                 }
+                let deadline = if lease.recovery_protocol >= 1 {
+                    let ttl = Duration::from_millis(task.valid_for_ms.into());
+                    Deadline::new(acquire_now, acquire_wall, ttl.saturating_sub(LEASE_MARGIN))
+                } else {
+                    deadline
+                };
                 let key = (task.job_id, task.attempt);
                 if let std::collections::btree_map::Entry::Vacant(entry) = self.running.entry(key) {
                     let (lease, receiver) = watch::channel(Some(deadline));
+                    let execution_id = task.execution_id.clone();
                     let process = tokio::spawn(execute_assignment(
                         task,
                         receiver,
                         self.cgroup_root.clone(),
-                        self.cache.clone(),
-                        self.artifacts.clone(),
-                        self.token.clone(),
-                        self.compression,
-                        self.activity.clone(),
+                        Transfer {
+                            cache: self.cache.clone(),
+                            artifacts: self.artifacts.clone(),
+                            token: self.token.clone(),
+                            compression: self.compression,
+                            activity: self.activity.clone(),
+                        },
+                        self.client.clone(),
+                        credentials,
                     ));
-                    entry.insert(Running { lease, process });
+                    entry.insert(Running {
+                        lease,
+                        process,
+                        execution_id,
+                    });
                     return Ok(INITIAL_DELAY.min(heartbeat));
                 }
             }
         }
         Ok(heartbeat)
+    }
+
+    async fn sample_power(&mut self) {
+        let Some(threshold) = self.drain_battery_percent else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= self.sample_power_at {
+            self.sample_power_at = now + Duration::from_secs(10);
+            let power = tokio::task::spawn_blocking(|| Hardware::discover().ok()?.power).await;
+            if let Ok(Some(power)) = power {
+                if power.source.as_deref() == Some("ac") {
+                    self.battery_stop_at = None;
+                } else if power.source.as_deref() == Some("battery") {
+                    if power
+                        .battery_percent
+                        .is_some_and(|percent| percent <= f32::from(threshold))
+                    {
+                        self.battery_stop_at.get_or_insert(now + self.drain_grace);
+                    } else if power
+                        .battery_percent
+                        .is_some_and(|percent| percent > f32::from(threshold) + 5.0)
+                    {
+                        self.battery_stop_at = None;
+                    }
+                }
+            }
+        }
+        if self.battery_stop_at.is_some_and(|deadline| now >= deadline) {
+            self.stop_running();
+        }
     }
 
     async fn network_calibration(&mut self) -> Option<(u64, u64)> {
@@ -401,26 +554,167 @@ impl Worker {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_assignment(
-    task: AssignedTask,
-    mut lease: watch::Receiver<Option<Instant>>,
-    cgroup_root: Option<PathBuf>,
+#[derive(Clone)]
+struct Transfer {
     cache: ArtifactStore,
-    mut artifacts: ArtifactServiceClient<Channel>,
+    artifacts: ArtifactServiceClient<Channel>,
     token: Token,
     compression: Compression,
     activity: Arc<artifact_transfer::Activity>,
+}
+
+impl Transfer {
+    async fn download(
+        &self,
+        descriptor: StoredDescriptor,
+        lease: &watch::Receiver<Option<Deadline>>,
+    ) -> Result<(mesh_artifact::Pin, bool)> {
+        retry_transfer(lease.clone(), || {
+            let mut artifacts = self.artifacts.clone();
+            let descriptor = descriptor.clone();
+            async move {
+                artifact_transfer::download_cached(
+                    &mut artifacts,
+                    &self.token,
+                    self.cache.clone(),
+                    descriptor,
+                    self.compression,
+                    &self.activity,
+                )
+                .await
+            }
+        })
+        .await
+    }
+
+    async fn publish(
+        &self,
+        store: ArtifactStore,
+        descriptor: StoredDescriptor,
+        lease: &watch::Receiver<Option<Deadline>>,
+    ) -> Result<ArtifactDescriptor> {
+        retry_transfer(lease.clone(), || {
+            let mut artifacts = self.artifacts.clone();
+            let store = store.clone();
+            let descriptor = descriptor.clone();
+            async move {
+                publish_output(
+                    &mut artifacts,
+                    &self.token,
+                    store,
+                    descriptor,
+                    self.compression,
+                )
+                .await
+            }
+        })
+        .await
+    }
+
+    async fn publish_json(
+        &self,
+        store: ArtifactStore,
+        document: serde_json::Value,
+        kind: StoredKind,
+        lease: &watch::Receiver<Option<Deadline>>,
+    ) -> Result<ArtifactDescriptor> {
+        let descriptor = tokio::task::spawn_blocking({
+            let store = store.clone();
+            move || -> Result<_> { Ok(store.ingest_bytes(&serde_json::to_vec(&document)?, kind)?) }
+        })
+        .await??;
+        self.publish(store, descriptor, lease).await
+    }
+}
+
+async fn retry_transfer<T, F: Future<Output = Result<T>>>(
+    mut lease: watch::Receiver<Option<Deadline>>,
+    mut operation: impl FnMut() -> F,
+) -> Result<T> {
+    let transfer = async {
+        let mut delay = INITIAL_DELAY;
+        loop {
+            match operation().await {
+                Err(error) if transient_transfer(&error) => {
+                    sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+                result => return result,
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = execution::wait_for_stop(&mut lease) => Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into()),
+        result = transfer => result,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn verification_rpc<T>(
+    operation: impl Future<Output = std::result::Result<tonic::Response<T>, Status>>,
+) -> std::result::Result<T, Status> {
+    tokio::time::timeout(Duration::from_secs(120), operation)
+        .await
+        .map_err(|_| Status::deadline_exceeded("artifact verification did not respond in time"))?
+        .map(tonic::Response::into_inner)
+}
+
+fn transient_transfer(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Status>().is_some_and(|status| {
+        matches!(
+            status.code(),
+            Code::Unavailable | Code::DeadlineExceeded | Code::Aborted | Code::Cancelled
+        )
+    }) || error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut
+            )
+        })
+}
+
+fn transfer_failure(error: &anyhow::Error) -> FailureClass {
+    if error
+        .downcast_ref::<Status>()
+        .is_some_and(|status| matches!(status.code(), Code::DataLoss | Code::NotFound))
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
+    {
+        FailureClass::Integrity
+    } else if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+    {
+        FailureClass::Interrupted
+    } else {
+        FailureClass::Transfer
+    }
+}
+
+async fn execute_assignment(
+    mut task: AssignedTask,
+    lease: watch::Receiver<Option<Deadline>>,
+    cgroup_root: Option<PathBuf>,
+    transfer: Transfer,
+    control: WorkerServiceClient<Channel>,
+    credentials: Option<WorkerCredentials>,
 ) -> ReportRequest {
     let started = Instant::now();
     let key = (task.job_id, task.attempt);
     let inputs = task.inputs.clone();
     let outputs = task.outputs.clone();
-    if inputs.is_empty() && outputs.is_empty() {
+    if inputs.is_empty() && outputs.is_empty() && task.checkpoint.is_none() {
         return execution::execute(task, lease, cgroup_root, None).await;
     }
     if task.cancel_requested {
-        return failed_report(key, "assignment stopped before staging");
+        return failed_report(
+            key,
+            "assignment stopped before staging",
+            FailureClass::Interrupted,
+        );
     }
     let mut pins = Vec::new();
     let mut input_hits = 0u64;
@@ -428,24 +722,23 @@ async fn execute_assignment(
 
     for input in &inputs {
         let Some(wire) = input.artifact.as_ref() else {
-            return failed_report(key, "input artifact descriptor is missing");
+            return failed_report(
+                key,
+                "input artifact descriptor is missing",
+                FailureClass::Integrity,
+            );
         };
         let descriptor = match artifact_transfer::from_wire_descriptor(wire) {
             Ok(descriptor) => descriptor,
-            Err(error) => return failed_report(key, &format!("invalid input artifact: {error}")),
+            Err(error) => {
+                return failed_report(
+                    key,
+                    &format!("invalid input artifact: {error}"),
+                    FailureClass::Integrity,
+                );
+            }
         };
-        let download = artifact_transfer::download_cached(
-            &mut artifacts,
-            &token,
-            cache.clone(),
-            descriptor.clone(),
-            compression,
-            &activity,
-        );
-        match tokio::select! {
-            () = execution::wait_for_stop(&mut lease) => return failed_report(key, "assignment stopped during staging"),
-            result = download => result,
-        } {
+        match transfer.download(descriptor.clone(), &lease).await {
             Ok((pin, hit)) => {
                 pins.push(pin);
                 input_hits += u64::from(hit);
@@ -455,21 +748,30 @@ async fn execute_assignment(
                 return failed_report(
                     key,
                     &format!("staging input {}: {error:#}", descriptor.digest),
+                    transfer_failure(&error),
                 );
             }
         }
         if descriptor.kind == StoredKind::DirectoryManifest {
-            let store = cache.clone();
+            let store = transfer.cache.clone();
             let digest = descriptor.digest;
             let manifest =
                 tokio::task::spawn_blocking(move || DirectoryManifest::read(&store, digest)).await;
             let manifest = match manifest {
                 Ok(Ok(manifest)) => manifest,
                 Ok(Err(error)) => {
-                    return failed_report(key, &format!("reading directory manifest: {error:#}"));
+                    return failed_report(
+                        key,
+                        &format!("reading directory manifest: {error:#}"),
+                        FailureClass::Integrity,
+                    );
                 }
                 Err(error) => {
-                    return failed_report(key, &format!("reading directory manifest: {error}"));
+                    return failed_report(
+                        key,
+                        &format!("reading directory manifest: {error}"),
+                        FailureClass::WorkerError,
+                    );
                 }
             };
             for entry in manifest.entries {
@@ -478,32 +780,25 @@ async fn execute_assignment(
                     size: entry.size,
                     kind: StoredKind::Output,
                 };
-                let download = artifact_transfer::download_cached(
-                    &mut artifacts,
-                    &token,
-                    cache.clone(),
-                    child,
-                    compression,
-                    &activity,
-                );
-                match tokio::select! {
-                    () = execution::wait_for_stop(&mut lease) => return failed_report(key, "assignment stopped during staging"),
-                    result = download => result,
-                } {
+                match transfer.download(child, &lease).await {
                     Ok((pin, hit)) => {
                         pins.push(pin);
                         input_hits += u64::from(hit);
                         input_misses += u64::from(!hit);
                     }
                     Err(error) => {
-                        return failed_report(key, &format!("staging directory member: {error:#}"));
+                        return failed_report(
+                            key,
+                            &format!("staging directory member: {error:#}"),
+                            transfer_failure(&error),
+                        );
                     }
                 }
             }
         }
     }
 
-    let stage_cache = cache.clone();
+    let stage_cache = transfer.cache.clone();
     let stage_inputs = inputs.clone();
     let staged = tokio::task::spawn_blocking(move || -> Result<StagingArea> {
         let mut area = StagingArea::create(stage_cache, &format!("job-{}-{}", key.0, key.1))?;
@@ -524,21 +819,52 @@ async fn execute_assignment(
         Ok(area)
     })
     .await;
-    let staging = match staged {
+    let mut staging = match staged {
         Ok(Ok(staging)) => staging,
         Ok(Err(error)) => {
-            return failed_report(key, &format!("creating isolated work directory: {error:#}"));
+            return failed_report(
+                key,
+                &format!("creating isolated work directory: {error:#}"),
+                FailureClass::WorkerError,
+            );
         }
         Err(error) => {
-            return failed_report(key, &format!("creating isolated work directory: {error}"));
+            return failed_report(
+                key,
+                &format!("creating isolated work directory: {error}"),
+                FailureClass::WorkerError,
+            );
         }
     };
+    let policy = task.checkpoint.take();
+    let mut resumed = None;
+    if let Some(policy) = &policy {
+        match resume_from_checkpoint(staging, policy, &task.checkpoints, &transfer, &lease).await {
+            Ok((area, checkpoint)) => {
+                staging = area;
+                if checkpoint.is_some() {
+                    task.argv = policy
+                        .resume_argv
+                        .iter()
+                        .map(|arg| arg.replace("{checkpoint}", &policy.path))
+                        .collect();
+                }
+                resumed = checkpoint;
+            }
+            Err(error) => {
+                return failed_report(
+                    key,
+                    &format!("staging checkpoint: {error:#}"),
+                    transfer_failure(&error),
+                );
+            }
+        }
+    }
     let staging_ms = started.elapsed().as_millis() as u64;
     drop(pins);
     let workdir = staging.path().to_path_buf();
-    let mut report = execution::execute(task, lease, cgroup_root, Some(workdir)).await;
-
-    let output_root = cache.root().join("work");
+    let staging = Arc::new(staging);
+    let output_root = transfer.cache.root().join("work");
     let publisher = tokio::task::spawn_blocking(move || -> Result<_> {
         let directory = tempfile::tempdir_in(output_root)?;
         let store = ArtifactStore::open(directory.path(), None)?;
@@ -548,14 +874,41 @@ async fn execute_assignment(
     let (_output_directory, output_store) = match publisher {
         Ok(Ok(publisher)) => publisher,
         Ok(Err(error)) => {
-            append_error(&mut report, &format!("opening output store: {error:#}"));
-            return report;
+            return failed_report(
+                key,
+                &format!("opening output store: {error:#}"),
+                FailureClass::WorkerError,
+            );
         }
         Err(error) => {
-            append_error(&mut report, &format!("output store task stopped: {error}"));
-            return report;
+            return failed_report(
+                key,
+                &format!("output store task stopped: {error}"),
+                FailureClass::WorkerError,
+            );
         }
     };
+    let execution_id = task.execution_id.clone();
+    let execute = execution::execute(task, lease.clone(), cgroup_root, Some(workdir));
+    let mut report = if let Some(policy) = policy {
+        let checkpoint = PublishCheckpointRequest {
+            credentials,
+            job_id: key.0,
+            attempt: key.1,
+            execution_id: execution_id.clone(),
+            ..Default::default()
+        };
+        tokio::select! {
+            report = execute => report,
+            () = publish_checkpoints(policy, checkpoint, resumed.clone(), staging.clone(),
+                &transfer, control, &lease) => unreachable!("checkpoint loop"),
+        }
+    } else {
+        execute.await
+    };
+    if lease.borrow().is_none_or(Deadline::expired) || (outputs.is_empty() && inputs.is_empty()) {
+        return report;
+    }
     let collector = output_store.clone();
     let collected = tokio::task::spawn_blocking(
         move || -> (Vec<(String, StoredDescriptor)>, Option<String>) {
@@ -603,26 +956,23 @@ async fn execute_assignment(
         ),
     };
     if let Some(error) = collection_error {
-        append_error(&mut report, &error);
+        append_error(&mut report, &error, FailureClass::WorkerError);
     }
 
     for (path, descriptor) in collected {
-        match publish_output(
-            &mut artifacts,
-            &token,
-            output_store.clone(),
-            descriptor,
-            compression,
-        )
-        .await
+        match transfer
+            .publish(output_store.clone(), descriptor, &lease)
+            .await
         {
             Ok(wire) => report.outputs.push(CollectedArtifact {
                 path,
                 artifact: Some(wire),
             }),
-            Err(error) => {
-                append_error(&mut report, &format!("publishing output {path}: {error:#}"))
-            }
+            Err(error) => append_error(
+                &mut report,
+                &format!("publishing output {path}: {error:#}"),
+                transfer_failure(&error),
+            ),
         }
     }
 
@@ -630,6 +980,8 @@ async fn execute_assignment(
         "version": 1,
         "job_id": key.0,
         "attempt": key.1,
+        "execution_id": hex::encode(&execution_id),
+        "resumed_checkpoint": resumed,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "staging_ms": staging_ms,
@@ -637,20 +989,20 @@ async fn execute_assignment(
         "cache_hits": input_hits,
         "cache_misses": input_misses,
     });
-    match publish_json(
-        &mut artifacts,
-        &token,
-        output_store.clone(),
-        metadata,
-        StoredKind::WorkflowMetadata,
-        compression,
-    )
-    .await
+    match transfer
+        .publish_json(
+            output_store.clone(),
+            metadata,
+            StoredKind::WorkflowMetadata,
+            &lease,
+        )
+        .await
     {
         Ok(descriptor) => report.execution_metadata = Some(descriptor),
         Err(error) => append_error(
             &mut report,
             &format!("publishing execution metadata: {error:#}"),
+            transfer_failure(&error),
         ),
     }
     let result = report.result.as_ref().expect("local execution result");
@@ -658,6 +1010,7 @@ async fn execute_assignment(
         "version": 1,
         "job_id": key.0,
         "attempt": key.1,
+        "execution_id": hex::encode(&execution_id),
         "execution_metadata": report.execution_metadata.as_ref().map(|descriptor| &descriptor.digest),
         "result": {
             "exit_code": result.exit_code,
@@ -677,39 +1030,23 @@ async fn execute_assignment(
             })
         }).collect::<Vec<_>>(),
     });
-    match publish_json(
-        &mut artifacts,
-        &token,
-        output_store,
-        result_manifest,
-        StoredKind::TaskResultManifest,
-        compression,
-    )
-    .await
+    match transfer
+        .publish_json(
+            output_store,
+            result_manifest,
+            StoredKind::TaskResultManifest,
+            &lease,
+        )
+        .await
     {
         Ok(descriptor) => report.result_manifest = Some(descriptor),
         Err(error) => append_error(
             &mut report,
             &format!("publishing result manifest: {error:#}"),
+            transfer_failure(&error),
         ),
     }
     report
-}
-
-async fn publish_json(
-    client: &mut ArtifactServiceClient<Channel>,
-    token: &Token,
-    store: ArtifactStore,
-    document: serde_json::Value,
-    kind: StoredKind,
-    compression: Compression,
-) -> Result<ArtifactDescriptor> {
-    let descriptor = tokio::task::spawn_blocking({
-        let store = store.clone();
-        move || -> Result<_> { Ok(store.ingest_bytes(&serde_json::to_vec(&document)?, kind)?) }
-    })
-    .await??;
-    artifact_transfer::upload_cached(client, token, store, descriptor, compression).await
 }
 
 async fn publish_output(
@@ -739,7 +1076,7 @@ async fn publish_output(
     artifact_transfer::upload_cached(client, token, store, descriptor, compression).await
 }
 
-fn failed_report(key: (u64, u32), error: &str) -> ReportRequest {
+fn failed_report(key: (u64, u32), error: &str, class: FailureClass) -> ReportRequest {
     let mut message = error.to_owned();
     truncate_error(&mut message);
     ReportRequest {
@@ -747,6 +1084,7 @@ fn failed_report(key: (u64, u32), error: &str) -> ReportRequest {
         attempt: key.1,
         result: Some(ResultSummary {
             error: message,
+            failure: class as i32,
             ..Default::default()
         }),
         logs: Some(JobLogs::default()),
@@ -754,8 +1092,11 @@ fn failed_report(key: (u64, u32), error: &str) -> ReportRequest {
     }
 }
 
-fn append_error(report: &mut ReportRequest, error: &str) {
+fn append_error(report: &mut ReportRequest, error: &str, class: FailureClass) {
     let result = report.result.get_or_insert_with(ResultSummary::default);
+    if result.error.is_empty() && result.exit_code == Some(0) {
+        result.failure = class as i32;
+    }
     if !result.error.is_empty() {
         result.error.push_str("; ");
     }

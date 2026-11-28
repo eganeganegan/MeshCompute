@@ -6,13 +6,15 @@ use std::{
 };
 
 use mesh_protocol::v1::{
-    ArtifactCacheInventory, ArtifactResults, AssignedTask, Attempt, Capabilities, Job, JobLogs,
-    JobState, ReportRequest, Task, Worker,
+    ArtifactCacheInventory, ArtifactDescriptor, ArtifactResults, AssignedTask, Attempt,
+    Capabilities, Checkpoint, FailureClass, Job, JobLogs, JobState, PublishCheckpointRequest,
+    ReportRequest, ResultSummary, Task, Worker, WorkerMode,
 };
 use prost::Message;
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, types::Type,
 };
+use sha2::{Digest, Sha256};
 use tonic::Code;
 
 use crate::resources;
@@ -31,11 +33,22 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const JOB_COLUMNS: &str = "id, state, task, attempt, worker_id, result, submitted_at, reason, reservation, artifact_results";
+const JOB_COLUMNS: &str = "id, state, task, attempt, worker_id, result, submitted_at, reason, reservation, artifact_results, execution_id, retry_at, failure,
+    (SELECT artifact FROM checkpoints WHERE job_id=jobs.id ORDER BY attempt DESC, sequence DESC LIMIT 1),
+    (SELECT attempt FROM checkpoints WHERE job_id=jobs.id ORDER BY attempt DESC, sequence DESC LIMIT 1),
+    (SELECT sequence FROM checkpoints WHERE job_id=jobs.id ORDER BY attempt DESC, sequence DESC LIMIT 1),
+    (SELECT published_at FROM checkpoints WHERE job_id=jobs.id ORDER BY attempt DESC, sequence DESC LIMIT 1)";
 const QUEUED: i32 = JobState::Queued as i32;
 const RUNNING: i32 = JobState::Running as i32;
 const CANCELLING: i32 = JobState::Cancelling as i32;
 const CANCELLED: i32 = JobState::Cancelled as i32;
+
+pub struct LeaseState {
+    pub active: Vec<Attempt>,
+    pub cancellations: Vec<Attempt>,
+    pub draining: bool,
+    pub recovery: bool,
+}
 
 pub struct Store {
     conn: Connection,
@@ -80,7 +93,7 @@ impl Store {
         let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
-        } else if version > 3 {
+        } else if version > 4 {
             bail!("unsupported Mesh database schema version {version}");
         } else {
             if version < 2 {
@@ -98,6 +111,10 @@ impl Store {
                 )?;
             }
         }
+        if version < 4 {
+            tx.execute_batch(include_str!("recovery.sql"))?;
+        }
+        validate_recovery(&tx).context("validating persisted controller state")?;
         tx.commit()?;
         Ok(Self { conn, _lock: lock })
     }
@@ -116,6 +133,7 @@ impl Store {
         self.write(now, |_| Ok(()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register(
         &mut self,
         now: i64,
@@ -124,15 +142,18 @@ impl Store {
         session: &[u8],
         name: &str,
         caps: &Capabilities,
-    ) -> Result<Vec<Attempt>> {
+        recovery: bool,
+    ) -> Result<LeaseState> {
         self.write(now, |tx| {
             let changed = tx.execute(
-                "INSERT INTO workers(id, session, name, caps, os, arch, seen_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO workers(id, session, name, caps, os, arch, seen_at, expires_at, recovery)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET session=excluded.session, name=excluded.name,
                     caps=excluded.caps, os=excluded.os, arch=excluded.arch,
-                    seen_at=excluded.seen_at, expires_at=excluded.expires_at
-                 WHERE workers.session=excluded.session OR workers.expires_at <= excluded.seen_at",
+                    seen_at=excluded.seen_at, expires_at=excluded.expires_at, recovery=excluded.recovery,
+                    local_drain=CASE WHEN workers.session=excluded.session THEN workers.local_drain ELSE 0 END
+                 WHERE workers.mode<>3 AND (workers.expires_at <= excluded.seen_at OR
+                    (workers.session=excluded.session AND workers.recovery=excluded.recovery))",
                 params![
                     id,
                     session,
@@ -141,19 +162,24 @@ impl Store {
                     caps.os,
                     caps.arch,
                     now,
-                    now + ttl
+                    now + ttl,
+                    recovery
                 ],
             )?;
             if changed == 0 {
+                if tx.query_row("SELECT mode=3 FROM workers WHERE id=?1", [id], |row| row.get(0))? {
+                    return Err(Error::Rpc(Code::PermissionDenied, "worker was removed"));
+                }
                 return Err(Error::Rpc(
                     Code::Aborted,
                     "worker identity already has a live session",
                 ));
             }
-            cancellations(tx, id)
+            lease_state(tx, id)
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn heartbeat(
         &mut self,
         now: i64,
@@ -161,11 +187,13 @@ impl Store {
         id: &str,
         session: &[u8],
         cache: Option<ArtifactCacheInventory>,
-    ) -> Result<Vec<Attempt>> {
+        known: &[Attempt],
+        draining: bool,
+    ) -> Result<LeaseState> {
         self.write(now, |tx| {
             let mut caps: Capabilities = tx
                 .query_row(
-                    "SELECT caps FROM workers WHERE id=?1 AND session=?2 AND expires_at > ?3",
+                    "SELECT caps FROM workers WHERE id=?1 AND session=?2 AND expires_at > ?3 AND mode<>3",
                     params![id, session, now],
                     |row| message(row, 0),
                 )
@@ -178,12 +206,38 @@ impl Store {
                 caps.cache = cache;
             }
             let changed = tx.execute(
-                "UPDATE workers SET seen_at=?1, expires_at=?2, caps=?5
-                 WHERE id=?3 AND session=?4 AND expires_at > ?1",
-                params![now, now + ttl, id, session, caps.encode_to_vec()],
+                "UPDATE workers SET seen_at=?1, expires_at=?2, caps=?5, local_drain=?6
+                 WHERE id=?3 AND session=?4 AND expires_at > ?1 AND mode<>3",
+                params![now, now + ttl, id, session, caps.encode_to_vec(), draining],
             )?;
             live(changed == 1)?;
-            cancellations(tx, id)
+            for attempt in known {
+                tx.execute(
+                    "UPDATE jobs SET lease_until=?1 WHERE id=?2 AND attempt=?3 AND worker_id=?4
+                     AND state IN (2,3) AND lease_until IS NOT NULL",
+                    params![now + ttl, attempt.job_id as i64, attempt.attempt, id],
+                )?;
+            }
+            lease_state(tx, id)
+        })
+    }
+
+    pub fn set_worker_mode(&mut self, now: i64, id: &str, mode: WorkerMode) -> Result<Worker> {
+        self.write(now, |tx| {
+            if tx.execute(
+                "UPDATE workers SET mode=?1, expires_at=CASE WHEN ?1=3 THEN min(expires_at,?3)
+                 ELSE expires_at END WHERE id=?2",
+                params![mode as i32, id, now],
+            )? == 0
+            {
+                return Err(Error::Rpc(Code::NotFound, "unknown worker"));
+            }
+            expire(tx, now)?;
+            Ok(tx.query_row(
+                &format!("SELECT {WORKER_COLUMNS} FROM workers WHERE id=?2"),
+                params![now, id],
+                worker,
+            )?)
         })
     }
 
@@ -248,7 +302,7 @@ impl Store {
             require_live(tx, now, id, session)?;
             let active = {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT id, state, task, attempt, reservation FROM jobs
+                    "SELECT id, state, task, attempt, reservation, execution_id FROM jobs
                      WHERE worker_id=?1 AND state IN (2,3) ORDER BY id",
                 )?;
                 stmt.query_map([id], assignment)?.collect::<rusqlite::Result<Vec<_>>>()?
@@ -258,8 +312,14 @@ impl Store {
                     attempt.job_id == job.job_id && attempt.attempt == job.attempt
                 }))
             }) {
-                return Ok(Some(missing.clone()));
+                return with_checkpoints(tx, now, id, missing.clone()).map(Some);
             }
+            let (paused, recovery, expires): (bool, bool, i64) = tx.query_row(
+                "SELECT mode<>1 OR local_drain<>0 OR ?2-seen_at >= (expires_at-seen_at)/2,
+                    recovery, expires_at FROM workers WHERE id=?1",
+                params![id, now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            if paused { return Ok(None); }
             let mut capacity = resources::capacity(tx.query_row(
                 "SELECT caps FROM workers WHERE id=?1", [id], |row| message(row, 0)
             )?);
@@ -272,14 +332,15 @@ impl Store {
                 let mut peers = None;
                 let mut stmt = tx.prepare_cached(
                     "SELECT j.id, j.task FROM jobs j JOIN workers w ON w.id=?1
-                     WHERE j.state=1 AND (j.os IS NULL OR
+                     WHERE j.state=1 AND j.retry_at<=?2 AND (j.os IS NULL OR
                         ((j.os='' OR j.os=w.os) AND (j.arch='' OR j.arch=w.arch)))
                      ORDER BY j.id",
                 )?;
-                let mut rows = stmt.query([id])?;
+                let mut rows = stmt.query(params![id, now])?;
                 let mut candidate = None;
                 while let Some(row) = rows.next()? {
                     let task: Task = message(row, 1)?;
+                    if !recovery && task.checkpoint.is_some() { continue; }
                     if known.is_none() && task.resources.is_some() {
                         continue;
                     }
@@ -308,11 +369,27 @@ impl Store {
             };
             let Some((job_id, reservation)) = candidate else { return Ok(None); };
             let task = tx.query_row(
-                "UPDATE jobs SET state=?1, worker_id=?2, attempt=attempt+1, reason='', reservation=?4
-                 WHERE id=?3 AND state=1 RETURNING id, state, task, attempt, reservation",
-                params![RUNNING, id, job_id, reservation.encode_to_vec()], assignment,
+                "UPDATE jobs SET state=?1, worker_id=?2, attempt=attempt+1, reason='', reservation=?4,
+                    execution_id=randomblob(16),
+                    lease_until=CASE WHEN ?5 THEN ?6 END, retry_at=0, result=NULL, logs=NULL,
+                    artifact_results=NULL
+                 WHERE id=?3 AND state=1 RETURNING id, state, task, attempt, reservation, execution_id",
+                params![RUNNING, id, job_id, reservation.encode_to_vec(), recovery, expires], assignment,
             )?;
-            Ok(Some(task))
+            with_checkpoints(tx, now, id, task).map(Some)
+        })
+    }
+
+    pub fn report_needs_verification(
+        &mut self,
+        now: i64,
+        id: &str,
+        session: &[u8],
+        request: &ReportRequest,
+    ) -> Result<bool> {
+        let fingerprint = Sha256::digest(request.encode_to_vec());
+        self.write(now, |tx| {
+            Ok(check_report(tx, now, id, session, request, fingerprint.as_slice())?.is_some())
         })
     }
 
@@ -323,79 +400,110 @@ impl Store {
         session: &[u8],
         request: ReportRequest,
     ) -> Result<()> {
-        let summary = request.result.as_ref().expect("validated report summary");
-        let result = summary.encode_to_vec();
-        let logs = request.logs.expect("validated report logs").encode_to_vec();
-        let artifacts = ArtifactResults {
-            outputs: request.outputs,
-            execution_metadata: request.execution_metadata,
-            result_manifest: request.result_manifest,
-        }
-        .encode_to_vec();
-        let finished = if summary.exit_code == Some(0) && summary.error.is_empty() {
-            JobState::Succeeded
-        } else {
-            JobState::Failed
-        };
+        let fingerprint = Sha256::digest(request.encode_to_vec());
+        let job_id = request.job_id as i64;
+        self.write(now, |tx| {
+            let Some((state, task)) = check_report(tx, now, id, session, &request, fingerprint.as_slice())? else {
+                return Ok(());
+            };
+            let summary = request.result.as_ref().expect("validated report summary");
+            let logs = request
+                .logs
+                .as_ref()
+                .expect("validated report logs")
+                .encode_to_vec();
+            let artifacts = ArtifactResults {
+                outputs: request.outputs,
+                execution_metadata: request.execution_metadata,
+                result_manifest: request.result_manifest,
+            };
+            let success = summary.exit_code == Some(0) && summary.error.is_empty();
+            let mut paths = std::collections::HashSet::new();
+            if artifacts.outputs.iter().any(|output| {
+                !paths.insert(&output.path) || !task.outputs.iter().any(|declared| {
+                    declared.path == output.path && output.artifact.as_ref().is_some_and(|value| {
+                        value.kind == declared.kind || value.kind == mesh_protocol::v1::ArtifactKind::DirectoryManifest as i32
+                    })
+                })
+            }) || (state == RUNNING && success && paths.len() != task.outputs.len()) {
+                return Err(Error::Rpc(Code::InvalidArgument, "report does not match declared outputs"));
+            }
+            let failure = classify(summary, state == CANCELLING);
+            let retry = state == RUNNING
+                && request.attempt < task.max_attempts && retryable(&task, failure, summary);
+            let next = if state == CANCELLING {
+                JobState::Cancelled
+            } else if retry {
+                JobState::Queued
+            } else if success {
+                JobState::Succeeded
+            } else {
+                JobState::Failed
+            };
+            let retry_at = if retry { retry_time(now, &task, request.attempt) } else { 0 };
+            tx.execute(
+                "UPDATE jobs SET state=?1, result=?2, logs=?3, artifact_results=?4, lease_until=NULL,
+                    retry_at=?5, failure=CASE WHEN ?6=0 THEN failure ELSE ?6 END, worker_id=CASE WHEN ?1=1 THEN NULL ELSE worker_id END,
+                    reservation=CASE WHEN ?1=1 THEN NULL ELSE reservation END,
+                    reason=CASE WHEN ?1=1 THEN 'retry scheduled after failure' ELSE reason END
+                 WHERE id=?7",
+                params![next as i32, summary.encode_to_vec(), logs,
+                    if retry { Vec::new() } else { artifacts.encode_to_vec() },
+                    retry_at, failure as i32, job_id],
+            )?;
+            tx.execute(
+                "INSERT INTO report_receipts VALUES (?1,?2,?3,?4,?5)",
+                params![job_id, request.attempt, id, session, fingerprint.as_slice()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn publish_checkpoint(
+        &mut self,
+        now: i64,
+        id: &str,
+        session: &[u8],
+        request: PublishCheckpointRequest,
+    ) -> Result<()> {
         self.write(now, |tx| {
             require_live(tx, now, id, session)?;
-            if !artifacts.is_empty() {
-                let task = tx.query_row(
-                    "SELECT task FROM jobs WHERE id=?1 AND attempt=?2 AND worker_id=?3",
-                    params![request.job_id as i64, request.attempt, id],
-                    |row| message::<Task>(row, 0),
-                ).optional()?.ok_or(Error::Rpc(Code::FailedPrecondition, "assignment is no longer active"))?;
-                let collected = ArtifactResults::decode(artifacts.as_slice()).expect("locally encoded results");
-                let mut paths = std::collections::HashSet::new();
-                if collected.outputs.iter().any(|output| {
-                    !paths.insert(&output.path) || !task.outputs.iter().any(|declared| {
-                        declared.path == output.path && output.artifact.as_ref().is_some_and(|value| {
-                            value.kind == declared.kind || value.kind == mesh_protocol::v1::ArtifactKind::DirectoryManifest as i32
-                        })
-                    })
-                }) {
-                    return Err(Error::Rpc(Code::InvalidArgument, "report contains undeclared or duplicate outputs"));
+            let job_id = request.job_id as i64;
+            let (task, reservation, os, arch): (Task, Option<mesh_protocol::v1::Reservation>, String, String) = tx.query_row(
+                "SELECT j.task, j.reservation, w.os, w.arch FROM jobs j JOIN workers w ON w.id=j.worker_id
+                 WHERE j.id=?1 AND j.attempt=?2 AND w.id=?3 AND j.execution_id=?4 AND j.state=2",
+                params![job_id, request.attempt, id, request.execution_id],
+                |row| Ok((message(row, 0)?, optional_message(row, 1)?, row.get(2)?, row.get(3)?)),
+            ).optional()?.ok_or_else(stale_attempt)?;
+            let policy = task.checkpoint.ok_or(Error::Rpc(Code::FailedPrecondition, "checkpointing is disabled"))?;
+            let artifact = request.artifact.expect("validated checkpoint").encode_to_vec();
+            let sequence = request.sequence as i64;
+            let latest: Option<(i64, Vec<u8>)> = tx.query_row(
+                "SELECT sequence, artifact FROM checkpoints WHERE job_id=?1 AND attempt=?2 ORDER BY sequence DESC LIMIT 1",
+                params![job_id, request.attempt], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((previous, bytes)) = latest {
+                if sequence == previous && bytes == artifact {
+                    return Ok(());
+                }
+                if sequence <= previous {
+                    return Err(Error::Rpc(Code::FailedPrecondition, "checkpoint sequence is stale or conflicting"));
                 }
             }
-            let change = tx.execute(
-                "UPDATE jobs SET state=CASE WHEN state=?1 THEN ?2 ELSE ?3 END, result=?4, logs=?5,
-                    artifact_results=?6
-                 WHERE id=?7 AND attempt=?8 AND worker_id=?9 AND state IN (2,3)",
-                params![
-                    CANCELLING,
-                    CANCELLED,
-                    finished as i32,
-                    result,
-                    logs,
-                    artifacts,
-                    request.job_id as i64,
-                    request.attempt,
-                    id
-                ],
+            let backend = reservation_backend(reservation.as_ref());
+            tx.execute(
+                "INSERT INTO checkpoints VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![job_id, request.attempt, sequence, artifact, os, arch, backend, now],
             )?;
-            if change == 1 {
-                return Ok(());
-            }
-            let duplicate: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND attempt=?2 AND worker_id=?3
-                    AND state IN (4,5,6) AND result=?4 AND logs=?5 AND coalesce(artifact_results, X'')=?6)",
-                params![
-                    request.job_id as i64,
-                    request.attempt,
-                    id,
-                    result,
-                    logs,
-                    artifacts
-                ],
-                |row| row.get(0),
+            tx.execute(
+                "DELETE FROM checkpoints WHERE job_id=?1 AND backend=?2 AND (?3 OR (os=?4 AND arch=?5))
+                 AND (attempt, sequence) NOT IN (
+                    SELECT attempt, sequence FROM checkpoints WHERE job_id=?1 AND backend=?2
+                       AND (?3 OR (os=?4 AND arch=?5)) ORDER BY attempt DESC, sequence DESC LIMIT 3
+                 )",
+                params![job_id, backend, policy.portable, os, arch],
             )?;
-            if duplicate {
-                return Ok(());
-            }
-            Err(Error::Rpc(
-                Code::FailedPrecondition,
-                "assignment is no longer active",
-            ))
+            Ok(())
         })
     }
 
@@ -403,7 +511,7 @@ impl Store {
         self.write(now, |tx| {
             tx.execute(
                 "UPDATE jobs SET state=CASE WHEN state=?1 THEN ?2 ELSE ?3 END,
-                    reason='cancel requested'
+                    reason='cancel requested', retry_at=0, failure=CASE WHEN state=1 THEN 6 ELSE failure END
                  WHERE id=?4 AND state IN (1,2)",
                 params![QUEUED, CANCELLED, CANCELLING, id],
             )?;
@@ -441,42 +549,275 @@ impl Store {
     }
 
     pub fn workers(&self, now: i64, limit: u32, after_id: &str) -> Result<Vec<Worker>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, caps, expires_at > ?1, seen_at FROM workers
-             WHERE id > ?2 ORDER BY id LIMIT ?3",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {WORKER_COLUMNS} FROM workers WHERE id > ?2 ORDER BY id LIMIT ?3"
+        ))?;
         Ok(stmt
-            .query_map(params![now, after_id, limit], |row| {
-                Ok(Worker {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    capabilities: Some(message(row, 2)?),
-                    online: row.get(3)?,
-                    last_seen_at_ms: row.get::<_, i64>(4)? as u64,
-                })
-            })?
+            .query_map(params![now, after_id, limit], worker)?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
 
+const WORKER_COLUMNS: &str = "id, name, caps, expires_at > ?1 AND mode<>3, seen_at,
+    CASE WHEN expires_at<=?1 OR mode=3 THEN 3 WHEN ?1-seen_at >= (expires_at-seen_at)/2 THEN 2 ELSE 1 END,
+    CASE WHEN mode=1 AND local_drain<>0 THEN 2 ELSE mode END,
+    (SELECT count(*) FROM jobs WHERE worker_id=workers.id AND state IN (2,3))";
+
+fn worker(row: &Row<'_>) -> rusqlite::Result<Worker> {
+    Ok(Worker {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        capabilities: Some(message(row, 2)?),
+        online: row.get(3)?,
+        last_seen_at_ms: row.get(4)?,
+        health: row.get::<_, i32>(5)?,
+        mode: row.get::<_, i32>(6)?,
+        active_attempts: row.get(7)?,
+    })
+}
+
 fn expire(conn: &Connection, now: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE jobs SET
-            state=CASE WHEN state=3 THEN 6 WHEN attempt < max_attempts THEN 1 ELSE 7 END,
-            worker_id=CASE WHEN state=2 AND attempt < max_attempts THEN NULL ELSE worker_id END,
-            reservation=CASE WHEN state=2 AND attempt < max_attempts THEN NULL ELSE reservation END,
-            reason=CASE WHEN state=3 THEN 'worker lease ended during cancellation'
-                        WHEN attempt < max_attempts THEN 'retrying after worker lease ended'
-                        ELSE 'worker lease ended before reporting a result' END
-         WHERE state IN (2,3) AND worker_id IN (SELECT id FROM workers WHERE expires_at <= ?1)",
-        [now],
+    let mut stmt = conn.prepare_cached(
+        "SELECT j.id, j.state, j.attempt, j.task FROM jobs j JOIN workers w ON w.id=j.worker_id
+         WHERE j.state IN (2,3) AND (w.expires_at<=?1 OR w.mode=3 OR j.lease_until<=?1)",
     )?;
+    let expired = stmt
+        .query_map([now], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, u32>(2)?,
+                message::<Task>(row, 3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, state, attempt, task) in expired {
+        let (next, reason, retry_at, failure) = if state == CANCELLING {
+            (
+                JobState::Cancelled,
+                "lease ended during cancellation",
+                0,
+                FailureClass::Cancelled,
+            )
+        } else if attempt < task.max_attempts {
+            (
+                JobState::Queued,
+                "retry scheduled after lease ended",
+                retry_time(now, &task, attempt),
+                FailureClass::LeaseLost,
+            )
+        } else {
+            (
+                JobState::Lost,
+                "lease ended before reporting a result",
+                0,
+                FailureClass::LeaseLost,
+            )
+        };
+        conn.execute(
+            "UPDATE jobs SET state=?1, reason=?2, retry_at=?3, failure=?4, lease_until=NULL,
+                worker_id=CASE WHEN ?1=1 THEN NULL ELSE worker_id END,
+                reservation=CASE WHEN ?1=1 THEN NULL ELSE reservation END
+             WHERE id=?5",
+            params![next as i32, reason, retry_at, failure as i32, id],
+        )?;
+    }
     Ok(())
+}
+
+fn retry_time(now: i64, task: &Task, attempt: u32) -> i64 {
+    let (base, max) = task.retry.as_ref().map_or((1_000, 30_000), |p| {
+        (i64::from(p.initial_backoff_ms), i64::from(p.max_backoff_ms))
+    });
+    now.saturating_add((base * (1i64 << attempt.saturating_sub(1).min(4))).min(max))
+}
+
+fn classify(summary: &ResultSummary, cancelled: bool) -> FailureClass {
+    if cancelled {
+        return FailureClass::Cancelled;
+    }
+    if summary.exit_code == Some(0) && summary.error.is_empty() {
+        return FailureClass::Unspecified;
+    }
+    match FailureClass::try_from(summary.failure).unwrap_or_default() {
+        FailureClass::WorkerError => FailureClass::WorkerError,
+        FailureClass::ApplicationExit => FailureClass::ApplicationExit,
+        FailureClass::Transfer => FailureClass::Transfer,
+        FailureClass::Integrity => FailureClass::Integrity,
+        FailureClass::Interrupted => FailureClass::Interrupted,
+        _ if summary.exit_code.is_some() || summary.signal.is_some() => {
+            FailureClass::ApplicationExit
+        }
+        _ => FailureClass::WorkerError,
+    }
+}
+
+fn retryable(task: &Task, failure: FailureClass, summary: &ResultSummary) -> bool {
+    failure == FailureClass::Interrupted
+        || task.retry.as_ref().is_some_and(|policy| match failure {
+            FailureClass::WorkerError | FailureClass::Transfer => policy.retry_worker_errors,
+            FailureClass::ApplicationExit => summary
+                .exit_code
+                .is_some_and(|code| policy.retry_exit_codes.contains(&code)),
+            _ => false,
+        })
+}
+
+fn check_report(
+    conn: &Connection,
+    now: i64,
+    id: &str,
+    session: &[u8],
+    request: &ReportRequest,
+    fingerprint: &[u8],
+) -> Result<Option<(i32, Task)>> {
+    let job_id = request.job_id as i64;
+    let receipt = conn.query_row(
+        "SELECT worker_id, session, fingerprint FROM report_receipts WHERE job_id=?1 AND attempt=?2",
+        params![job_id, request.attempt],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?)),
+    ).optional()?;
+    if let Some((worker, nonce, digest)) = receipt {
+        return if worker == id && nonce == session && digest == fingerprint {
+            Ok(None)
+        } else {
+            Err(stale_attempt())
+        };
+    }
+    require_live(conn, now, id, session)?;
+    let active = conn
+        .query_row(
+            "SELECT state, task FROM jobs WHERE id=?1 AND attempt=?2 AND worker_id=?3
+            AND (execution_id=?4 OR (length(?4)=0 AND lease_until IS NULL)) AND state IN (2,3)",
+            params![job_id, request.attempt, id, request.execution_id],
+            |row| Ok((row.get(0)?, message(row, 1)?)),
+        )
+        .optional()?;
+    active.map(Some).ok_or_else(stale_attempt)
+}
+
+fn stale_attempt() -> Error {
+    Error::Rpc(
+        Code::FailedPrecondition,
+        "assignment is no longer active or report conflicts",
+    )
+}
+
+fn validate_recovery(conn: &Connection) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    ensure!(check == "ok", "SQLite quick_check: {check}");
+    let mut foreign_keys = conn.prepare("PRAGMA foreign_key_check")?;
+    ensure!(
+        foreign_keys.query([])?.next()?.is_none(),
+        "invalid database foreign keys"
+    );
+    let invalid: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE
+            (state=1 AND attempt>=max_attempts) OR (state NOT IN (2,3) AND lease_until IS NOT NULL)
+            OR (lease_until IS NOT NULL AND (execution_id IS NULL OR lease_until<=0))
+            OR (state IN (2,3) AND (lease_until IS NOT NULL) <>
+                 (SELECT recovery FROM workers WHERE workers.id=jobs.worker_id))
+          UNION ALL SELECT 1 FROM checkpoints c JOIN jobs j ON j.id=c.job_id WHERE c.attempt>j.attempt
+          UNION ALL SELECT 1 FROM report_receipts r JOIN jobs j ON j.id=r.job_id
+              WHERE r.attempt>j.attempt OR (r.attempt=j.attempt AND j.state IN (2,3)))",
+        [], |row| row.get(0),
+    )?;
+    ensure!(
+        !invalid,
+        "inconsistent persisted leases, jobs, receipts, or checkpoints"
+    );
+    let mut workers = conn.prepare("SELECT caps, os, arch FROM workers")?;
+    let mut worker_rows = workers.query([])?;
+    while let Some(row) = worker_rows.next()? {
+        let caps: Capabilities = message(row, 0)?;
+        ensure!(
+            caps.os == row.get::<_, String>(1)? && caps.arch == row.get::<_, String>(2)?,
+            "persisted worker platform differs from its capabilities"
+        );
+    }
+    let mut jobs =
+        conn.prepare("SELECT task, max_attempts, reservation FROM jobs WHERE state IN (1,2,3)")?;
+    let mut rows = jobs.query([])?;
+    while let Some(row) = rows.next()? {
+        let task: Task = message(row, 0)?;
+        let _: Option<mesh_protocol::v1::Reservation> = optional_message(row, 2)?;
+        ensure!(
+            task.max_attempts == row.get::<_, u32>(1)? && !task.argv.is_empty(),
+            "invalid persisted task"
+        );
+    }
+    let mut checkpoints = conn.prepare("SELECT artifact FROM checkpoints")?;
+    let mut rows = checkpoints.query([])?;
+    while let Some(row) = rows.next()? {
+        let artifact: ArtifactDescriptor = message(row, 0)?;
+        ensure!(
+            artifact.kind == mesh_protocol::v1::ArtifactKind::Checkpoint as i32
+                && artifact.digest.parse::<mesh_artifact::Digest>().is_ok(),
+            "invalid persisted checkpoint descriptor"
+        );
+    }
+    Ok(())
+}
+
+fn with_checkpoints(
+    conn: &Connection,
+    now: i64,
+    id: &str,
+    mut task: AssignedTask,
+) -> Result<AssignedTask> {
+    if let Some(policy) = task.checkpoint.as_ref() {
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.artifact, c.attempt, c.sequence, c.published_at
+               FROM checkpoints c JOIN workers w ON w.id=?2
+              WHERE c.job_id=?1 AND c.attempt<?3 AND c.backend=?4
+                AND (?5 OR (c.os=w.os AND c.arch=w.arch))
+              ORDER BY c.attempt DESC, c.sequence DESC LIMIT 3",
+        )?;
+        task.checkpoints = stmt
+            .query_map(
+                params![
+                    task.job_id as i64,
+                    id,
+                    task.attempt,
+                    reservation_backend(task.reservation.as_ref()),
+                    policy.portable
+                ],
+                |row| checkpoint_row(row, 0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    if !task.execution_id.is_empty() {
+        let deadline: Option<i64> = conn.query_row(
+            "SELECT lease_until FROM jobs WHERE id=?1",
+            [task.job_id as i64],
+            |row| row.get(0),
+        )?;
+        if let Some(deadline) = deadline {
+            task.valid_for_ms = u32::try_from(deadline.saturating_sub(now)).unwrap_or(0);
+        }
+    }
+    Ok(task)
+}
+
+fn reservation_backend(reservation: Option<&mesh_protocol::v1::Reservation>) -> &str {
+    reservation
+        .and_then(|r| r.gpus.first())
+        .map_or("cpu", |gpu| gpu.backend.as_str())
+}
+
+fn checkpoint_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Checkpoint> {
+    Ok(Checkpoint {
+        artifact: Some(message(row, first)?),
+        attempt: row.get(first + 1)?,
+        sequence: row.get(first + 2)?,
+        published_at_ms: row.get(first + 3)?,
+    })
 }
 
 fn require_live(conn: &Connection, now: i64, id: &str, session: &[u8]) -> Result<()> {
     let valid = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workers WHERE id=?1 AND session=?2 AND expires_at > ?3)",
+        "SELECT EXISTS(SELECT 1 FROM workers WHERE id=?1 AND session=?2 AND expires_at > ?3 AND mode<>3)",
         params![id, session, now],
         |row| row.get(0),
     )?;
@@ -493,16 +834,38 @@ fn live(valid: bool) -> Result<()> {
     Ok(())
 }
 
-fn cancellations(conn: &Connection, id: &str) -> Result<Vec<Attempt>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT id, attempt FROM jobs WHERE worker_id=?1 AND state=?2")?;
-    let rows = stmt.query_map(params![id, CANCELLING], |row| {
-        Ok(Attempt {
-            job_id: row.get::<_, i64>(0)? as u64,
-            attempt: row.get(1)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+fn lease_state(conn: &Connection, id: &str) -> Result<LeaseState> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, attempt, state FROM jobs WHERE worker_id=?1 AND state IN (2,3) ORDER BY id",
+    )?;
+    let mut active = Vec::new();
+    let mut cancellations = Vec::new();
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let attempt = attempt_row(row)?;
+        if row.get::<_, i32>(2)? == CANCELLING {
+            cancellations.push(attempt);
+        }
+        active.push(attempt);
+    }
+    let (draining, recovery) = conn.query_row(
+        "SELECT mode<>1 OR local_drain<>0, recovery FROM workers WHERE id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(LeaseState {
+        active,
+        cancellations,
+        draining,
+        recovery,
+    })
+}
+
+fn attempt_row(row: &Row<'_>) -> rusqlite::Result<Attempt> {
+    Ok(Attempt {
+        job_id: row.get(0)?,
+        attempt: row.get(1)?,
+    })
 }
 
 struct PlacementWorker {
@@ -512,6 +875,7 @@ struct PlacementWorker {
     capacity: mesh_protocol::v1::ResourceCapacity,
     cached: std::collections::HashMap<String, u64>,
     compute_rate: f64,
+    recovery: bool,
 }
 
 impl PlacementWorker {
@@ -519,7 +883,8 @@ impl PlacementWorker {
         let Some(cache) = self.caps.cache.as_ref() else {
             return false;
         };
-        capacity_fits(cache, task)
+        (self.recovery || task.checkpoint.is_none())
+            && capacity_fits(cache, task)
             && task.platform.as_ref().is_none_or(|platform| {
                 (platform.os.is_empty() || platform.os == self.caps.os)
                     && (platform.arch.is_empty() || platform.arch == self.caps.arch)
@@ -580,15 +945,22 @@ fn artifact_worker_can_run(tx: &Transaction<'_>, id: &str, task: &Task) -> Resul
 }
 
 fn placement_workers(tx: &Transaction<'_>, now: i64) -> Result<Vec<PlacementWorker>> {
-    let mut stmt = tx.prepare_cached("SELECT id, caps FROM workers WHERE expires_at > ?1")?;
+    let mut stmt = tx.prepare_cached(
+        "SELECT id, caps, recovery FROM workers WHERE expires_at > ?1 AND mode=1 AND local_drain=0
+        AND ?1-seen_at < (expires_at-seen_at)/2",
+    )?;
     let rows = stmt.query_map([now], |row| {
-        Ok((row.get::<_, String>(0)?, message::<Capabilities>(row, 1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            message::<Capabilities>(row, 1)?,
+            row.get::<_, bool>(2)?,
+        ))
     })?;
     let mut reservations =
         tx.prepare_cached("SELECT reservation FROM jobs WHERE worker_id=?1 AND state IN (2,3)")?;
     let mut workers = Vec::new();
     for row in rows {
-        let (id, caps) = row?;
+        let (id, caps, recovery) = row?;
         let Some(cache) = caps.cache.as_ref() else {
             continue;
         };
@@ -619,6 +991,7 @@ fn placement_workers(tx: &Transaction<'_>, now: i64) -> Result<Vec<PlacementWork
             capacity,
             cached,
             compute_rate,
+            recovery,
         });
     }
     Ok(workers)
@@ -656,6 +1029,14 @@ fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
             .as_ref()
             .and_then(|value| value.execution_metadata.clone()),
         result_manifest: artifacts.and_then(|value| value.result_manifest),
+        execution_id: row.get::<_, Option<Vec<u8>>>(10)?.unwrap_or_default(),
+        retry_at_ms: row.get(11)?,
+        last_failure: row.get(12)?,
+        latest_checkpoint: if row.get_ref(13)?.as_blob().is_ok() {
+            Some(checkpoint_row(row, 13)?)
+        } else {
+            None
+        },
     })
 }
 
@@ -669,6 +1050,9 @@ fn assignment(row: &Row<'_>) -> rusqlite::Result<AssignedTask> {
         reservation: optional_message(row, 4)?,
         inputs: task.inputs,
         outputs: task.outputs,
+        checkpoint: task.checkpoint,
+        execution_id: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
+        ..Default::default()
     })
 }
 
@@ -711,7 +1095,9 @@ mod tests {
             system_memory_bytes: None,
             ..Default::default()
         };
-        store.register(10, 10, worker, &old, "", &caps).unwrap();
+        store
+            .register(10, 10, worker, &old, "", &caps, false)
+            .unwrap();
         let job = store
             .submit(
                 11,
@@ -732,11 +1118,13 @@ mod tests {
         assert_eq!(first.attempt, 1);
         assert_eq!(store.acquire(13, worker, &old, None).unwrap(), Some(first));
         assert!(matches!(
-            store.register(14, 10, worker, &new, "", &caps),
+            store.register(14, 10, worker, &new, "", &caps, false),
             Err(Error::Rpc(Code::Aborted, _))
         ));
-        store.register(20, 10, worker, &new, "", &caps).unwrap();
-        let second = store.acquire(21, worker, &new, None).unwrap().unwrap();
+        store
+            .register(20, 3000, worker, &new, "", &caps, false)
+            .unwrap();
+        let second = store.acquire(1020, worker, &new, None).unwrap().unwrap();
         assert_eq!(second.attempt, 2);
         let mut report = ReportRequest {
             credentials: None,
@@ -750,20 +1138,281 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            store.report(22, worker, &old, report.clone()),
+            store.report(1022, worker, &old, report.clone()),
             Err(Error::Rpc(Code::FailedPrecondition, _))
         ));
         assert!(matches!(
-            store.report(22, worker, &new, report.clone()),
+            store.report(1022, worker, &new, report.clone()),
             Err(Error::Rpc(Code::FailedPrecondition, _))
         ));
         report.attempt = 2;
-        store.report(23, worker, &new, report.clone()).unwrap();
-        store.report(24, worker, &new, report).unwrap();
+        store.report(1023, worker, &new, report.clone()).unwrap();
+        store.report(1024, worker, &new, report).unwrap();
         assert_eq!(
-            store.cancel(25, job.id as i64).unwrap().state,
+            store.cancel(1025, job.id as i64).unwrap().state,
             JobState::Succeeded as i32
         );
+    }
+
+    #[test]
+    fn heartbeat_renews_only_acknowledged_attempts_and_backoff_survives_restart() {
+        use mesh_protocol::v1::{ResourceCapacity, RetryPolicy};
+        let directory = DatabaseDirectory::new();
+        let path = directory.0.join("test.db");
+        let mut store = Store::open(&path).unwrap();
+        let id = "worker";
+        let session = [9; 16];
+        let caps = Capabilities {
+            cpu_parallelism: 2,
+            capacity: Some(ResourceCapacity {
+                cpu_slots: 2,
+                max_concurrency: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store
+            .register(1000, 200, id, &session, "worker", &caps, true)
+            .unwrap();
+        let task = Task {
+            max_attempts: 3,
+            argv: vec!["echo".into()],
+            retry: Some(RetryPolicy {
+                initial_backoff_ms: 100,
+                max_backoff_ms: 150,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let first_job = store.submit(1001, task.clone(), None).unwrap().id;
+        let second_job = store.submit(1001, task, None).unwrap().id;
+        let first = store
+            .acquire(1002, id, &session, Some(&[]))
+            .unwrap()
+            .unwrap();
+        let known = [Attempt {
+            job_id: first.job_id,
+            attempt: first.attempt,
+        }];
+        let second = store
+            .acquire(1003, id, &session, Some(&known))
+            .unwrap()
+            .unwrap();
+        assert_eq!((first.job_id, second.job_id), (first_job, second_job));
+        assert_ne!(first.execution_id, second.execution_id);
+        store
+            .heartbeat(1100, 200, id, &session, None, &known, false)
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let still_active = store
+            .heartbeat(1200, 200, id, &session, None, &known, false)
+            .unwrap();
+        assert_eq!(still_active.active, known);
+        let waiting = store.get(1200, second_job as i64).unwrap();
+        assert_eq!(waiting.state, QUEUED);
+        assert_eq!(waiting.retry_at_ms, 1300);
+        assert_eq!(waiting.last_failure, FailureClass::LeaseLost as i32);
+        assert!(
+            store
+                .acquire(1299, id, &session, Some(&known))
+                .unwrap()
+                .is_none()
+        );
+        store
+            .heartbeat(1300, 200, id, &session, None, &known, false)
+            .unwrap();
+        let retry = store
+            .acquire(1300, id, &session, Some(&known))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.attempt, 2);
+        assert_ne!(retry.execution_id, second.execution_id);
+        let stale = ReportRequest {
+            execution_id: second.execution_id,
+            job_id: second.job_id,
+            attempt: second.attempt,
+            logs: Some(JobLogs::default()),
+            result: Some(ResultSummary {
+                exit_code: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.report(1301, id, &session, stale),
+            Err(Error::Rpc(Code::FailedPrecondition, _))
+        ));
+        store.disconnect(1302, id, &session).unwrap();
+        assert_eq!(
+            store.get(1302, second.job_id as i64).unwrap().retry_at_ms,
+            1452
+        );
+    }
+
+    #[test]
+    fn recovery_rejects_inconsistent_persisted_attempts() {
+        let directory = DatabaseDirectory::new();
+        let path = directory.0.join("test.db");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .submit(
+                10,
+                Task {
+                    argv: vec!["echo".into()],
+                    max_attempts: 2,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE jobs SET lease_until=123", [])
+            .unwrap();
+        drop(store);
+        let error = Store::open(&path)
+            .err()
+            .expect("inconsistent state must fail recovery");
+        assert!(format!("{error:#}").contains("inconsistent persisted leases"));
+    }
+
+    #[test]
+    fn checkpoints_are_ordered_fenced_and_filtered_by_compatibility() {
+        use mesh_protocol::v1::{
+            ArtifactKind, CheckpointPolicy, GpuDevice, ResourceCapacity, ResourceRequest,
+            RetryPolicy,
+        };
+        for (portable, target_backend, expected) in
+            [(false, "cuda", 0), (true, "cuda", 3), (true, "metal", 0)]
+        {
+            let directory = DatabaseDirectory::new();
+            let path = directory.0.join("test.db");
+            let mut store = Store::open(&path).unwrap();
+            let caps = |os: &str, arch: &str, backend: &str| Capabilities {
+                os: os.into(),
+                arch: arch.into(),
+                cpu_parallelism: 1,
+                capacity: Some(ResourceCapacity {
+                    cpu_slots: 1,
+                    max_concurrency: 1,
+                    gpus: vec![GpuDevice {
+                        id: "0".into(),
+                        backend: backend.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let source = [1; 16];
+            let target = [2; 16];
+            store
+                .register(
+                    1,
+                    1000,
+                    "source",
+                    &source,
+                    "",
+                    &caps("linux", "x86_64", "cuda"),
+                    true,
+                )
+                .unwrap();
+            store
+                .register(
+                    1,
+                    1000,
+                    "target",
+                    &target,
+                    "",
+                    &caps("macos", "aarch64", target_backend),
+                    true,
+                )
+                .unwrap();
+            let job = store
+                .submit(
+                    2,
+                    Task {
+                        argv: vec!["program".into()],
+                        max_attempts: 2,
+                        resources: Some(ResourceRequest {
+                            gpu_count: 1,
+                            ..Default::default()
+                        }),
+                        retry: Some(RetryPolicy {
+                            initial_backoff_ms: 100,
+                            max_backoff_ms: 100,
+                            ..Default::default()
+                        }),
+                        checkpoint: Some(CheckpointPolicy {
+                            portable,
+                            format: "app-v1".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+                .id;
+            let first = store
+                .acquire(3, "source", &source, Some(&[]))
+                .unwrap()
+                .unwrap();
+            let publish = |sequence| PublishCheckpointRequest {
+                job_id: job,
+                attempt: 1,
+                execution_id: first.execution_id.clone(),
+                sequence,
+                artifact: Some(ArtifactDescriptor {
+                    digest: format!("sha256:{sequence:064x}"),
+                    kind: ArtifactKind::Checkpoint as i32,
+                    size: 512,
+                }),
+                ..Default::default()
+            };
+            for sequence in 1..=4 {
+                store
+                    .publish_checkpoint(4, "source", &source, publish(sequence))
+                    .unwrap();
+            }
+            store
+                .publish_checkpoint(5, "source", &source, publish(4))
+                .unwrap();
+            let mut conflict = publish(4);
+            conflict.artifact.as_mut().unwrap().size = 513;
+            assert!(matches!(
+                store.publish_checkpoint(5, "source", &source, conflict),
+                Err(Error::Rpc(Code::FailedPrecondition, _))
+            ));
+            assert!(matches!(
+                store.publish_checkpoint(5, "source", &source, publish(3)),
+                Err(Error::Rpc(Code::FailedPrecondition, _))
+            ));
+            store.disconnect(6, "source", &source).unwrap();
+            drop(store);
+            let mut store = Store::open(&path).unwrap();
+            let retry = store
+                .acquire(107, "target", &target, Some(&[]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(retry.attempt, 2);
+            assert_eq!(retry.checkpoints.len(), expected);
+            if expected > 0 {
+                assert_eq!(
+                    retry
+                        .checkpoints
+                        .iter()
+                        .map(|c| c.sequence)
+                        .collect::<Vec<_>>(),
+                    [4, 3, 2]
+                );
+            }
+            assert!(matches!(
+                store.publish_checkpoint(108, "target", &target, publish(10)),
+                Err(Error::Rpc(Code::FailedPrecondition, _))
+            ));
+        }
     }
 
     #[test]
@@ -779,7 +1428,7 @@ mod tests {
             ..Default::default()
         };
         store
-            .register(10, 100, "worker", &session, "", &caps)
+            .register(10, 100, "worker", &session, "", &caps, false)
             .unwrap();
         let task = Task {
             argv: vec!["echo".into()],
@@ -846,10 +1495,26 @@ mod tests {
         };
         let session = [3; 16];
         store
-            .register(1, 100, "fast", &session, "", &caps(false, 2_000_000_000u64))
+            .register(
+                1,
+                100,
+                "fast",
+                &session,
+                "",
+                &caps(false, 2_000_000_000u64),
+                false,
+            )
             .unwrap();
         store
-            .register(1, 10, "cached", &session, "", &caps(true, 500_000_000u64))
+            .register(
+                1,
+                10,
+                "cached",
+                &session,
+                "",
+                &caps(true, 500_000_000u64),
+                false,
+            )
             .unwrap();
         let task = Task {
             argv: vec!["echo".into()],
@@ -933,7 +1598,7 @@ mod tests {
             ..Default::default()
         };
         store
-            .register(10, 100, "test", &session, "", &caps)
+            .register(10, 100, "test", &session, "", &caps, false)
             .unwrap();
         let task = Task {
             argv: vec!["echo".into()],
@@ -991,7 +1656,10 @@ mod tests {
         );
         store.cancel(16, large as i64).unwrap();
         assert_eq!(
-            store.heartbeat(17, 100, "test", &session, None).unwrap(),
+            store
+                .heartbeat(17, 100, "test", &session, None, &[], false)
+                .unwrap()
+                .cancellations,
             std::slice::from_ref(&known[1])
         );
         store

@@ -26,11 +26,16 @@ const HELP: &str = "Usage:
       [--labels LIST] [--exclusive LIST] [--probe-executables LIST]
       [--benchmark | --no-benchmark] [--cgroup-root PATH]
       [--cache-dir PATH] [--cache-capacity SIZE] [--artifact-compression none|rle]
+      [--drain-grace-secs N] [--drain-battery-percent N]
   mesh nodes [--after WORKER_ID] [--limit COUNT]
+  mesh worker drain|restore|remove WORKER_ID [--controller URL] [--ca PEM]
   mesh submit [--os OS] [--arch ARCH] [--any-platform] [--attempts COUNT]
       [--cpus N] [--mem SIZE] [--gpu N] [--gpu-mem SIZE] [--backend NAME]
       [--requires LIST] [--labels LIST] [--exclusive LIST] [--request-id HEX]
       [--input DIGEST=PATH,...] [--output PATH,...]
+      [--retry-worker-errors] [--retry-exit-codes LIST] [--retry-initial-ms N] [--retry-max-ms N]
+      [--checkpoint PATH --checkpoint-format ID --resume-argv JSON]
+      [--checkpoint-interval-ms N] [--checkpoint-portable]
       -- COMMAND [ARG ...]
   mesh submit --array INPUT... [--array-concurrency N] [--array-queue N]
       [task options] -- COMMAND ['{input}' ...]
@@ -99,10 +104,13 @@ pub async fn run() -> Result<()> {
             .await
         }
         Some("worker") => {
-            ensure!(
-                args.next().as_deref() == Some("start"),
-                "expected mesh worker start"
-            );
+            match args.next().as_deref() {
+                Some("start") => {}
+                Some("drain") => return worker_mode(WorkerMode::Draining, args).await,
+                Some("restore") => return worker_mode(WorkerMode::Enabled, args).await,
+                Some("remove") => return worker_mode(WorkerMode::Removed, args).await,
+                _ => bail!("expected mesh worker start, drain, restore, or remove"),
+            }
             let mut options = Options::parse(args, false)?;
             let (address, ca) = connection(&mut options);
             let name = options.take("--name").unwrap_or_default();
@@ -120,12 +128,31 @@ pub async fn run() -> Result<()> {
                 Some(value) => Some(parse_list("--gpu-devices", &value)?),
                 None => None,
             };
+            let drain_grace = options.number("--drain-grace-secs", 30u64)?;
+            ensure!(
+                drain_grace <= 86_400,
+                "--drain-grace-secs must be at most 86400"
+            );
+            let drain_battery_percent = options
+                .take("--drain-battery-percent")
+                .map(|value| {
+                    value
+                        .parse::<u8>()
+                        .context("invalid --drain-battery-percent")
+                })
+                .transpose()?;
+            ensure!(
+                drain_battery_percent.is_none_or(|value| (1..=95).contains(&value)),
+                "--drain-battery-percent must be between 1 and 95"
+            );
             let worker_options = worker::Options {
                 address,
                 ca,
                 name,
                 identity,
                 benchmark,
+                drain_grace: Duration::from_secs(drain_grace),
+                drain_battery_percent,
                 cpu_slots: options
                     .take("--cpu-slots")
                     .map(|value| value.parse().context("invalid --cpu-slots"))
@@ -345,6 +372,22 @@ fn scheduler(mut args: std::vec::IntoIter<String>) -> Result<()> {
     Ok(())
 }
 
+async fn worker_mode(mode: WorkerMode, mut args: std::vec::IntoIter<String>) -> Result<()> {
+    let worker_id = args.next().context("missing worker ID")?;
+    let mut options = Options::parse(args, false)?;
+    let (address, ca) = connection(&mut options);
+    options.done()?;
+    let token = Token::from_env("MESH_OPERATOR_TOKEN")?;
+    let mut client = OperatorServiceClient::new(channel(&address, ca.as_deref())?);
+    let request = SetWorkerModeRequest {
+        worker_id,
+        mode: mode as i32,
+    };
+    let worker = rpc(client.set_worker_mode(authenticated(&token, request))).await?;
+    println!("{}", worker_json(worker));
+    Ok(())
+}
+
 async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result<()> {
     let id = match command {
         "inspect" | "logs" | "cancel" => Some(
@@ -483,6 +526,7 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let (retry, checkpoint) = recovery_options(&mut options)?;
             let task = Task {
                 argv: options
                     .argv
@@ -494,11 +538,15 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
                 inputs,
                 outputs,
                 staging_objects: Vec::new(),
+                retry,
+                checkpoint,
             };
             options.done()?;
             ensure!(!task.argv.is_empty(), "missing command after --");
-            let uses_artifacts = !task.inputs.is_empty() || !task.outputs.is_empty();
-            if task.resources.is_some() || uses_artifacts {
+            let uses_artifacts =
+                !task.inputs.is_empty() || !task.outputs.is_empty() || task.checkpoint.is_some();
+            let uses_recovery = task.retry.is_some() || task.checkpoint.is_some();
+            if task.resources.is_some() || uses_artifacts || uses_recovery {
                 let features = rpc(client.features(authenticated(&token, Ack {})))
                     .await
                     .context("checking controller features")?;
@@ -509,6 +557,10 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
                 ensure!(
                     !uses_artifacts || features.artifact_protocol >= 1,
                     "controller does not support artifact staging"
+                );
+                ensure!(
+                    !uses_recovery || features.recovery_protocol >= 1,
+                    "controller does not support retry policies or checkpointing"
                 );
             }
             if let Some(patterns) = array_patterns {
@@ -596,7 +648,13 @@ async fn submit_array(
         (1..=5).contains(&attempts),
         "--attempts must be between 1 and 5"
     );
-    template.max_attempts = 1;
+    let controller_retries = template.checkpoint.is_some() || template.retry.is_some();
+    let attempts = if controller_retries {
+        1
+    } else {
+        template.max_attempts = 1;
+        attempts
+    };
     let total = inputs.len() as u64;
     let limit = concurrency.min(queue_bound);
     let mut array = LazyTaskArray::new(inputs.into_iter(), total, limit, limit, attempts);
@@ -608,6 +666,11 @@ async fn submit_array(
             let mut task = template.clone();
             for argument in &mut task.argv {
                 *argument = argument.replace("{input}", &item.input);
+            }
+            if let Some(checkpoint) = &mut task.checkpoint {
+                for argument in &mut checkpoint.resume_argv {
+                    *argument = argument.replace("{input}", &item.input);
+                }
             }
             let request = SubmitRequest {
                 task: Some(task),
@@ -643,8 +706,13 @@ async fn submit_array(
         for (index, item, job, success) in terminal {
             active.remove(&index);
             let state = JobState::try_from(job.state).unwrap_or_default();
+            let execution_attempt = if controller_retries {
+                job.attempt
+            } else {
+                item.attempt
+            };
             histories.entry(index).or_default().push(json!({
-                "attempt": item.attempt,
+                "attempt": execution_attempt,
                 "job_id": job.id,
                 "state": state.as_str_name().trim_start_matches("JOB_STATE_").to_ascii_lowercase(),
                 "result": job.result.map(|result| json!({ "exit_code": result.exit_code, "signal": result.signal, "duration_ms": result.duration_ms, "error": result.error })),
@@ -652,7 +720,7 @@ async fn submit_array(
             let retrying = array.complete(index, success);
             if !retrying {
                 results.push(json!({
-                    "index": index, "input": item.input, "attempts": item.attempt,
+                    "index": index, "input": item.input, "attempts": execution_attempt,
                     "state": state.as_str_name().trim_start_matches("JOB_STATE_").to_ascii_lowercase(),
                     "jobs": histories.remove(&index).unwrap_or_default(),
                 }));
@@ -760,6 +828,13 @@ fn job_json(job: Job) -> Value {
         "id": job.id, "state": state, "attempt": job.attempt,
         "worker_id": (!job.worker_id.is_empty()).then_some(job.worker_id),
         "submitted_at_ms": job.submitted_at_ms, "reason": job.reason,
+        "execution_id": (!job.execution_id.is_empty()).then(|| hex::encode(&job.execution_id)),
+        "retry_at_ms": (job.retry_at_ms != 0).then_some(job.retry_at_ms),
+        "last_failure": failure_json(job.last_failure),
+        "latest_checkpoint": job.latest_checkpoint.map(|checkpoint| json!({
+            "attempt": checkpoint.attempt, "sequence": checkpoint.sequence,
+            "published_at_ms": checkpoint.published_at_ms, "artifact": checkpoint.artifact.as_ref().map(artifact_json),
+        })),
         "reservation": job.reservation.map(|r| json!({
             "cpus": r.cpus, "memory_bytes": r.memory_bytes, "host_memory_bytes": r.host_memory_bytes,
             "gpu_memory_bytes": r.gpu_memory_bytes, "gpu_devices": r.gpus.iter().map(gpu_json).collect::<Vec<_>>(),
@@ -767,6 +842,14 @@ fn job_json(job: Job) -> Value {
         })),
         "task": job.task.map(|task| json!({
             "argv": task.argv, "max_attempts": task.max_attempts,
+            "retry": task.retry.map(|r| json!({
+                "initial_backoff_ms": r.initial_backoff_ms, "max_backoff_ms": r.max_backoff_ms,
+                "retry_worker_errors": r.retry_worker_errors, "retry_exit_codes": r.retry_exit_codes,
+            })),
+            "checkpoint": task.checkpoint.map(|p| json!({
+                "path": p.path, "interval_ms": p.interval_ms, "resume_argv": p.resume_argv,
+                "format": p.format, "portable": p.portable,
+            })),
             "platform": task.platform.map(|platform| json!({
                 "os": (!platform.os.is_empty()).then_some(platform.os),
                 "arch": (!platform.arch.is_empty()).then_some(platform.arch),
@@ -799,10 +882,24 @@ fn job_json(job: Job) -> Value {
     })
 }
 
+fn failure_json(value: i32) -> Option<String> {
+    let failure = FailureClass::try_from(value).unwrap_or_default();
+    (failure != FailureClass::Unspecified).then(|| {
+        failure
+            .as_str_name()
+            .trim_start_matches("FAILURE_CLASS_")
+            .to_ascii_lowercase()
+    })
+}
+
 fn worker_json(worker: Worker) -> Value {
     json!({
         "id": worker.id, "name": worker.name, "online": worker.online,
-        "last_seen_at_ms": worker.last_seen_at_ms,
+        "last_seen_at_ms": worker.last_seen_at_ms, "active_attempts": worker.active_attempts,
+        "health": WorkerHealth::try_from(worker.health).unwrap_or_default().as_str_name()
+            .trim_start_matches("WORKER_HEALTH_").to_ascii_lowercase(),
+        "mode": WorkerMode::try_from(worker.mode).unwrap_or_default().as_str_name()
+            .trim_start_matches("WORKER_MODE_").to_ascii_lowercase(),
         "capabilities": worker.capabilities.map(|caps| json!({
             "os": caps.os, "arch": caps.arch, "cpu_parallelism": caps.cpu_parallelism,
             "system_memory_bytes": caps.system_memory_bytes,
@@ -837,6 +934,57 @@ fn gpu_json(gpu: &GpuDevice) -> Value {
         "id": gpu.id, "backend": gpu.backend, "selector": gpu.selector,
         "memory_bytes": gpu.memory_bytes, "shares_host_memory": gpu.shares_host_memory,
     })
+}
+
+fn recovery_options(
+    options: &mut Options,
+) -> Result<(Option<RetryPolicy>, Option<CheckpointPolicy>)> {
+    let retry = [
+        "--retry-worker-errors",
+        "--retry-exit-codes",
+        "--retry-initial-ms",
+        "--retry-max-ms",
+    ]
+    .iter()
+    .any(|flag| options.flags.contains_key(*flag))
+    .then(|| -> Result<_> {
+        let retry_exit_codes = options
+            .list("--retry-exit-codes")?
+            .iter()
+            .map(|code| {
+                code.parse::<i32>()
+                    .context("invalid --retry-exit-codes value")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RetryPolicy {
+            initial_backoff_ms: options.number("--retry-initial-ms", 1000)?,
+            max_backoff_ms: options.number("--retry-max-ms", 30_000)?,
+            retry_worker_errors: options.take("--retry-worker-errors").is_some(),
+            retry_exit_codes,
+        })
+    })
+    .transpose()?;
+    let checkpoint = options
+        .take("--checkpoint")
+        .map(|path| -> Result<_> {
+            let format = options
+                .take("--checkpoint-format")
+                .context("--checkpoint requires --checkpoint-format")?;
+            let argv = options
+                .take("--resume-argv")
+                .context("--checkpoint requires --resume-argv")?;
+            let resume_argv = serde_json::from_str(&argv)
+                .context("--resume-argv must be a JSON array of strings")?;
+            Ok(CheckpointPolicy {
+                path,
+                interval_ms: options.number("--checkpoint-interval-ms", 30_000)?,
+                resume_argv,
+                format,
+                portable: options.take("--checkpoint-portable").is_some(),
+            })
+        })
+        .transpose()?;
+    Ok((retry, checkpoint))
 }
 
 fn resource_request(options: &mut Options) -> Result<Option<ResourceRequest>> {
@@ -937,7 +1085,11 @@ impl Options {
                 }
                 ensure!(!values.is_empty(), "missing value for --array");
                 values.join("\u{1f}")
-            } else if (flag == "--any-platform" && submission)
+            } else if (submission
+                && matches!(
+                    flag.as_str(),
+                    "--any-platform" | "--retry-worker-errors" | "--checkpoint-portable"
+                ))
                 || matches!(flag.as_str(), "--benchmark" | "--no-benchmark")
             {
                 String::new()

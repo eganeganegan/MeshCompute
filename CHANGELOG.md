@@ -4,6 +4,10 @@
 
 ### Added
 
+- Per-attempt execution leases and execution IDs, worker health and drain states, fenced report receipts, and crash recovery with persisted retry backoff.
+- Periodic verified application checkpoints with native resume commands and explicit portability rules.
+- Worker drain, restore, and removal commands, graceful signal handling, optional low-battery draining, and a process fault-injection harness.
+
 - Content-addressed SHA-256 artifacts covering files, directory manifests, executables, workflow metadata, checkpoints, and task-result manifests, with chunked streaming, resumable partials, integrity verification, atomic publication, deduplication, and configurable raw or RLE transfer encoding.
 - Bounded worker-local LRU caches with pinning, garbage collection, concurrent access, inventory and transfer metrics, safe isolated task staging, declared output collection, and persisted artifact results.
 - Data-locality prediction incorporating cached bytes and artifact counts, measured bandwidth and latency, and existing transfer pressure, including placement where a slower cached worker wins.

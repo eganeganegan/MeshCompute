@@ -50,6 +50,16 @@ target/debug/mesh artifact inventory
 
 Uploads and downloads are chunked, resumable, integrity-checked, and atomically published. Workers maintain bounded LRU caches and stage inputs in isolated work directories. Directory inputs use manifests instead of archive extraction. See the [artifact guide](docs/design/artifacts.md).
 
+## Fault tolerance and worker maintenance
+
+```sh
+mesh submit --attempts 3 --retry-exit-codes 75 -- ./simulation
+mesh worker drain WORKER_ID
+mesh worker restore WORKER_ID
+```
+
+Retries can execute the same native command more than once. Mesh accepts one terminal outcome per job and fences stale attempts. Applications can publish verified restart files for later attempts. See the [fault tolerance guide](docs/design/fault-tolerance.md) for checkpoint setup, recovery behavior, and fault injection.
+
 ## Scheduling and job arrays
 
 The policy library provides FIFO, round-robin, weighted round-robin, least-loaded, resource-aware bin packing, earliest predicted completion, priority, conservative backfilling, and aging. Compare them with a deterministic discrete-event workload:

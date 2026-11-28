@@ -33,9 +33,7 @@ The CLI reuses a submission ID for one automatic retry after an unavailable cont
 | Cancelling | Cancelled when a report arrives or the lease ends. |
 | Succeeded, failed, cancelled, lost | Terminal. |
 
-Heartbeats renew worker leases. Workers reconnect with capped backoff and stop their local process group if they cannot renew before their local deadline. The controller uses an eight-second lease by default. Controller restart preserves queued jobs, active assignments until their recorded leases expire, and terminal results. A worker can renew a still-valid lease after restart. Keep the database on local storage and run one controller per database.
-
-Cancellation signals the Unix process group and waits for the direct child. A process that creates a separate session can escape this group. An abrupt host or daemon crash can leave local processes running. The controller distinguishes a lost result and never infers success from an expired lease. By default only one attempt is allowed. Set `--attempts` up to five for jobs that can safely repeat after lease loss. A nonzero process exit does not trigger retry.
+The controller uses an eight-second lease by default. Workers reconnect with capped backoff and resume their still-valid session after a controller restart. A job can execute repeatedly when retries are enabled, and a lease can end before execution starts. See [fault tolerance](fault-tolerance.md) for delivery semantics, worker maintenance, retry classes, and application checkpoints.
 
 ## Validation and capacity
 

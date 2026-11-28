@@ -39,7 +39,7 @@ use tonic::{
 
 use crate::{
     MAX_LOG_BYTES, Token, resources, shutdown,
-    store::{Error, Store},
+    store::{Error, LeaseState, Store},
     worker_id,
 };
 
@@ -95,6 +95,8 @@ pub async fn start(options: Options) -> Result<()> {
         ttl_ms: options.lease_secs * 1000,
     };
 
+    service.db(Store::maintain).await?;
+
     let mut server = Server::builder().concurrency_limit_per_connection(16);
     let scheme = if let Some((cert, key)) = options.tls {
         let identity = Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
@@ -135,7 +137,8 @@ pub async fn start(options: Options) -> Result<()> {
         }
     });
 
-    let result = server
+    let (stopping, incoming_stop) = tokio::sync::oneshot::channel();
+    let server = server
         .add_service(
             WorkerServiceServer::new(service.clone()).max_decoding_message_size(256 * 1024),
         )
@@ -147,8 +150,20 @@ pub async fn start(options: Options) -> Result<()> {
                 .max_decoding_message_size(1024 * 1024)
                 .max_encoding_message_size(1024 * 1024),
         )
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown())
-        .await;
+        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+            let _ = incoming_stop.await;
+        });
+    tokio::pin!(server);
+    let result = tokio::select! {
+        result = &mut server => result,
+        () = shutdown() => {
+            let _ = stopping.send(());
+            match tokio::time::timeout(Duration::from_secs(3), &mut server).await {
+                Ok(result) => result,
+                Err(_) => Ok(()),
+            }
+        }
+    };
     caretaker.abort();
     result?;
     Ok(())
@@ -182,13 +197,16 @@ impl Controller {
         .map_err(internal)?
     }
 
-    fn lease(&self, id: String, cancellations: Vec<Attempt>) -> Lease {
+    fn lease(&self, id: String, state: LeaseState) -> Lease {
         Lease {
             worker_id: id,
             valid_for_ms: self.ttl_ms,
             heartbeat_every_ms: (self.ttl_ms / 4).min(1000),
-            cancel_requested: !cancellations.is_empty(),
-            cancellations,
+            cancel_requested: !state.cancellations.is_empty(),
+            cancellations: state.cancellations,
+            active: state.active,
+            draining: state.draining,
+            recovery_protocol: u32::from(state.recovery),
         }
     }
 }
@@ -218,7 +236,15 @@ impl WorkerService for Controller {
         let ttl = i64::from(self.ttl_ms);
         let cancel = self
             .db(move |store, now| {
-                store.register(now, ttl, &worker_id, &session, &request.name, &caps)
+                store.register(
+                    now,
+                    ttl,
+                    &worker_id,
+                    &session,
+                    &request.name,
+                    &caps,
+                    request.recovery_protocol >= 1,
+                )
             })
             .await?;
         Ok(Response::new(self.lease(id, cancel)))
@@ -227,11 +253,28 @@ impl WorkerService for Controller {
     async fn heartbeat(&self, request: Request<HeartbeatRequest>) -> Reply<Lease> {
         let request = authorize(request, &self.worker_token)?;
         validate_cache_inventory(request.cache.as_ref())?;
+        if request.known.len() > 2 * resources::MAX_SLOTS as usize
+            || request.known.iter().any(|a| {
+                a.job_id == 0 || a.job_id > i64::MAX as u64 || !(1..=5).contains(&a.attempt)
+            })
+        {
+            return Err(invalid("invalid acknowledged attempts"));
+        }
         let (id, session) = credentials(request.credentials)?;
         let worker_id = id.clone();
         let ttl = i64::from(self.ttl_ms);
         let cancel = self
-            .db(move |store, now| store.heartbeat(now, ttl, &worker_id, &session, request.cache))
+            .db(move |store, now| {
+                store.heartbeat(
+                    now,
+                    ttl,
+                    &worker_id,
+                    &session,
+                    request.cache,
+                    &request.known,
+                    request.draining,
+                )
+            })
             .await?;
         Ok(Response::new(self.lease(id, cancel)))
     }
@@ -277,6 +320,8 @@ impl WorkerService for Controller {
             .ok_or_else(|| invalid("logs are required"))?;
         if request.attempt == 0
             || request.attempt > 5
+            || !matches!(request.execution_id.len(), 0 | 16)
+            || FailureClass::try_from(result.failure).is_err()
             || result.error.len() > 2048
             || (result.exit_code.is_some() && result.signal.is_some())
             || (result.exit_code.is_none() && result.signal.is_none() && result.error.is_empty())
@@ -313,10 +358,36 @@ impl WorkerService for Controller {
             .map(from_wire_descriptor)
             .collect::<Checked<Vec<_>>>()?;
         if !descriptors.is_empty() {
+            let report = request.clone();
+            let worker = id.clone();
+            let nonce = session.clone();
+            let needs_verification = self
+                .db(move |store, now| {
+                    store.report_needs_verification(now, &worker, &nonce, &report)
+                })
+                .await?;
+            if !needs_verification {
+                return Ok(Response::new(Ack {}));
+            }
             let store = self.artifacts.clone();
             tokio::task::spawn_blocking(move || {
                 for descriptor in descriptors {
-                    require_artifact(&store, &descriptor)?;
+                    verify_artifact(&store, &descriptor)?;
+                    if descriptor.kind == StoredKind::DirectoryManifest {
+                        let manifest =
+                            mesh_artifact::DirectoryManifest::read(&store, descriptor.digest)
+                                .map_err(artifact_error)?;
+                        for member in manifest.entries {
+                            verify_artifact(
+                                &store,
+                                &StoredDescriptor {
+                                    digest: member.digest,
+                                    size: member.size,
+                                    kind: StoredKind::Output,
+                                },
+                            )?;
+                        }
+                    }
                 }
                 Ok::<_, Status>(())
             })
@@ -324,6 +395,38 @@ impl WorkerService for Controller {
             .map_err(internal)??;
         }
         self.db(move |store, now| store.report(now, &id, &session, request))
+            .await?;
+        Ok(Response::new(Ack {}))
+    }
+
+    async fn publish_checkpoint(&self, request: Request<PublishCheckpointRequest>) -> Reply<Ack> {
+        let mut request = authorize(request, &self.worker_token)?;
+        let (id, session) = credentials(request.credentials.take())?;
+        checked_id(request.job_id)?;
+        if !(1..=5).contains(&request.attempt)
+            || request.execution_id.len() != 16
+            || request.sequence == 0
+            || request.sequence > i64::MAX as u64
+        {
+            return Err(invalid("invalid checkpoint attempt or sequence"));
+        }
+        let descriptor = from_wire_descriptor(
+            request
+                .artifact
+                .as_ref()
+                .ok_or_else(|| invalid("checkpoint artifact is required"))?,
+        )?;
+        if descriptor.kind != StoredKind::Checkpoint {
+            return Err(invalid("artifact is not a checkpoint"));
+        }
+        if let Some(artifact) = request.artifact.as_mut() {
+            artifact.digest = descriptor.digest.to_string();
+        }
+        let artifacts = self.artifacts.clone();
+        tokio::task::spawn_blocking(move || verify_artifact(&artifacts, &descriptor))
+            .await
+            .map_err(internal)??;
+        self.db(move |store, now| store.publish_checkpoint(now, &id, &session, request))
             .await?;
         Ok(Response::new(Ack {}))
     }
@@ -343,6 +446,7 @@ impl OperatorService for Controller {
         Ok(Response::new(ControllerFeatures {
             resource_protocol: 1,
             artifact_protocol: 1,
+            recovery_protocol: 1,
         }))
     }
 
@@ -443,6 +547,26 @@ impl OperatorService for Controller {
         ))
     }
 
+    async fn set_worker_mode(&self, request: Request<SetWorkerModeRequest>) -> Reply<Worker> {
+        let request = authorize(request, &self.operator_token)?;
+        let mode =
+            WorkerMode::try_from(request.mode).map_err(|_| invalid("invalid worker mode"))?;
+        if mode == WorkerMode::Unspecified
+            || request.worker_id.len() != 64
+            || !request
+                .worker_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(invalid("invalid worker ID or mode"));
+        }
+        let id = request.worker_id.to_ascii_lowercase();
+        Ok(Response::new(
+            self.db(move |store, now| store.set_worker_mode(now, &id, mode))
+                .await?,
+        ))
+    }
+
     async fn list_workers(&self, request: Request<ListWorkersRequest>) -> Reply<WorkerList> {
         let request = authorize(request, &self.operator_token)?;
         let limit = page_limit(request.limit)?;
@@ -450,7 +574,10 @@ impl OperatorService for Controller {
             return Err(invalid("invalid worker cursor"));
         }
         let workers = self
-            .db(move |store, now| store.workers(now, limit, &request.after_id))
+            .db(move |store, now| {
+                store.maintain(now)?;
+                store.workers(now, limit, &request.after_id)
+            })
             .await?;
         Ok(Response::new(WorkerList { workers }))
     }
@@ -514,7 +641,14 @@ impl ArtifactService for Controller {
             if writer.is_complete() {
                 return Ok(expected_descriptor);
             }
+            // A concurrent uploader may advance the durable prefix after
+            // the sender queries status. Let it query the new offset and retry.
+            let mut first = true;
             while let Some(chunk) = receiver.blocking_recv() {
+                if first && chunk.offset != writer.offset() {
+                    return Err(Status::aborted("artifact upload position changed"));
+                }
+                first = false;
                 if let Some(descriptor) = chunk.artifact.as_ref() {
                     let descriptor = from_wire_descriptor(descriptor)?;
                     if descriptor != expected_descriptor {
@@ -526,7 +660,13 @@ impl ArtifactService for Controller {
                     .write_chunk_limited(chunk.offset, &chunk.data, compression, 256 * 1024)
                     .map_err(artifact_error)?;
             }
-            writer.finish().map_err(artifact_error)
+            writer.finish().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    Status::aborted("artifact upload stopped before all bytes arrived")
+                } else {
+                    artifact_error(error)
+                }
+            })
         });
         while let Some(chunk) = artifact_message(&mut stream).await? {
             bytes_received.fetch_add(chunk.data.len() as u64, Ordering::Relaxed);
@@ -786,12 +926,50 @@ fn validate_task(task: &Task) -> Checked<()> {
     {
         return Err(invalid("invalid artifact input or output specification"));
     }
+    if let Some(retry) = &task.retry {
+        if !(100..=300_000).contains(&retry.initial_backoff_ms)
+            || !(retry.initial_backoff_ms..=300_000).contains(&retry.max_backoff_ms)
+            || retry.retry_exit_codes.len() > 32
+            || retry
+                .retry_exit_codes
+                .iter()
+                .any(|code| !(1..=255).contains(code))
+        {
+            return Err(invalid("invalid retry policy"));
+        }
+    }
+    if let Some(checkpoint) = &task.checkpoint {
+        if !safe_relative(&checkpoint.path)
+            || checkpoint.path.len() > 1024
+            || !(100..=3_600_000).contains(&checkpoint.interval_ms)
+            || !identifier(&checkpoint.format)
+            || checkpoint.resume_argv.is_empty()
+            || checkpoint.resume_argv[0].is_empty()
+            || checkpoint.resume_argv.len() > 128
+            || checkpoint
+                .resume_argv
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                > 16 * 1024
+            || checkpoint.resume_argv.iter().any(|arg| arg.contains('\0'))
+            || !checkpoint
+                .resume_argv
+                .iter()
+                .any(|arg| arg.contains("{checkpoint}"))
+        {
+            return Err(invalid(
+                "invalid checkpoint path, format, interval, or resume command",
+            ));
+        }
+    }
     let mut paths = BTreeSet::new();
     if !task
         .inputs
         .iter()
         .map(|input| input.path.as_str())
         .chain(task.outputs.iter().map(|output| output.path.as_str()))
+        .chain(task.checkpoint.iter().map(|spec| spec.path.as_str()))
         .all(|path| paths.insert(path))
     {
         return Err(invalid("artifact paths must be unique"));
@@ -809,6 +987,12 @@ fn validate_task(task: &Task) -> Checked<()> {
 
 fn safe_relative(value: &str) -> bool {
     mesh_artifact::validate_relative(Path::new(value)).is_ok()
+}
+
+fn verify_artifact(store: &ArtifactStore, expected: &StoredDescriptor) -> Checked<()> {
+    store
+        .verify(expected.digest, expected.size)
+        .map_err(artifact_error)
 }
 
 fn require_artifact(
@@ -889,4 +1073,182 @@ fn status(code: Code, message: &'static str) -> Status {
         message: message.into(),
     };
     Status::with_details(code, message, details.encode_to_vec().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authenticated;
+
+    fn controller(directory: &Path) -> Controller {
+        Controller {
+            store: Arc::new(Mutex::new(Store::open(&directory.join("mesh.db")).unwrap())),
+            artifacts: ArtifactStore::open(directory.join("artifacts"), None).unwrap(),
+            artifact_bytes_sent: Arc::new(AtomicU64::new(0)),
+            artifact_bytes_received: Arc::new(AtomicU64::new(0)),
+            database_slot: Arc::new(Semaphore::new(1)),
+            worker_token: Token("ab".repeat(32)),
+            operator_token: Token("cd".repeat(32)),
+            ttl_ms: 60_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn result_commit_requires_verified_complete_objects_across_controller_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = controller(directory.path());
+        let worker_token = service.worker_token.clone();
+        let operator_token = service.operator_token.clone();
+        let credentials = Some(WorkerCredentials {
+            key: vec![1; 32],
+            session: vec![2; 16],
+        });
+        service
+            .register(authenticated(
+                &worker_token,
+                RegisterRequest {
+                    credentials: credentials.clone(),
+                    recovery_protocol: 1,
+                    capabilities: Some(Capabilities {
+                        os: "linux".into(),
+                        arch: "x86_64".into(),
+                        cpu_parallelism: 1,
+                        cache: Some(ArtifactCacheInventory::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        let job = service
+            .submit(authenticated(
+                &operator_token,
+                SubmitRequest {
+                    task: Some(Task {
+                        argv: vec!["program".into()],
+                        max_attempts: 1,
+                        outputs: vec![ArtifactOutput {
+                            path: "data.bin".into(),
+                            kind: ArtifactKind::Output as i32,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let assignment = service
+            .acquire(authenticated(
+                &worker_token,
+                AcquireRequest {
+                    credentials: credentials.clone(),
+                    multi_slot: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .task
+            .unwrap();
+
+        let bytes = b"verified result";
+        let (digest, size) = Digest::hash_reader(bytes.as_slice()).unwrap();
+        let expected = StoredDescriptor {
+            digest,
+            size,
+            kind: StoredKind::Output,
+        };
+        let mut partial = service.artifacts.begin(expected.clone()).unwrap();
+        partial
+            .write_chunk(0, &bytes[..4], StoredCompression::None)
+            .unwrap();
+        drop(partial);
+        let report = ReportRequest {
+            credentials,
+            job_id: job.id,
+            attempt: assignment.attempt,
+            execution_id: assignment.execution_id,
+            result: Some(ResultSummary {
+                exit_code: Some(0),
+                ..Default::default()
+            }),
+            logs: Some(JobLogs::default()),
+            outputs: vec![CollectedArtifact {
+                path: "data.bin".into(),
+                artifact: Some(to_wire_descriptor(&expected)),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            service
+                .report(authenticated(&worker_token, report.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        drop(service);
+
+        let service = controller(directory.path());
+        let mut partial = service.artifacts.begin(expected).unwrap();
+        assert_eq!(partial.offset(), 4);
+        partial
+            .write_chunk(4, &bytes[4..], StoredCompression::None)
+            .unwrap();
+        partial.finish().unwrap();
+
+        let object_name = hex::encode(digest.as_bytes());
+        let file = service
+            .artifacts
+            .root()
+            .join("objects")
+            .join(&object_name[..2])
+            .join(object_name);
+        std::fs::write(&file, vec![0x42; bytes.len()]).unwrap();
+        assert_eq!(
+            service
+                .report(authenticated(&worker_token, report.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+        let request = || authenticated(&operator_token, JobRequest { job_id: job.id });
+        assert_eq!(
+            service.get_job(request()).await.unwrap().get_ref().state,
+            JobState::Running as i32
+        );
+        std::fs::write(file, bytes).unwrap();
+        service
+            .report(authenticated(&worker_token, report.clone()))
+            .await
+            .unwrap();
+        drop(service);
+
+        let service = controller(directory.path());
+        service
+            .report(authenticated(&worker_token, report.clone()))
+            .await
+            .unwrap();
+        let mut conflict = report;
+        conflict.result.as_mut().unwrap().exit_code = Some(7);
+        assert_eq!(
+            service
+                .report(authenticated(&worker_token, conflict))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        let accepted = service.get_job(request()).await.unwrap().into_inner();
+        assert_eq!(accepted.state, JobState::Succeeded as i32);
+        assert_eq!(
+            accepted.outputs[0].artifact.as_ref().unwrap().digest,
+            digest.to_string()
+        );
+    }
 }

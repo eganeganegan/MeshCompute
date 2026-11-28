@@ -3,10 +3,10 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{ExitStatus, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use mesh_protocol::v1::{AssignedTask, JobLogs, ReportRequest, ResultSummary};
+use mesh_protocol::v1::{AssignedTask, FailureClass, JobLogs, ReportRequest, ResultSummary};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -18,7 +18,7 @@ use crate::{MAX_LOG_BYTES, enforcement::Limits, resources::legacy_reservation};
 
 pub async fn execute(
     task: AssignedTask,
-    mut lease: watch::Receiver<Option<Instant>>,
+    mut lease: watch::Receiver<Option<Deadline>>,
     cgroup_root: Option<PathBuf>,
     working_directory: Option<PathBuf>,
 ) -> ReportRequest {
@@ -27,7 +27,7 @@ pub async fn execute(
     let mut logs = JobLogs::default();
     let reservation = task.reservation.clone().unwrap_or_else(legacy_reservation);
     let limits =
-        if task.cancel_requested || lease.borrow().is_none_or(|deadline| deadline <= started) {
+        if task.cancel_requested || lease.borrow().is_none_or(|deadline| deadline.expired()) {
             Ok(None)
         } else {
             Limits::create(cgroup_root, &reservation, task.job_id, task.attempt)
@@ -35,8 +35,14 @@ pub async fn execute(
                 .map(Some)
         };
     match limits {
-        Err(error) => result.error = format!("configuring Linux resource limits: {error}"),
-        Ok(None) => result.error = "assignment stopped before process start".into(),
+        Err(error) => {
+            result.failure = FailureClass::WorkerError as i32;
+            result.error = format!("configuring Linux resource limits: {error}");
+        }
+        Ok(None) => {
+            result.failure = FailureClass::Interrupted as i32;
+            result.error = "assignment stopped before process start".into();
+        }
         Ok(Some(limits)) => {
             let executable = std::path::Path::new(&task.argv[0]);
             let executable = working_directory
@@ -57,7 +63,10 @@ pub async fn execute(
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .process_group(0);
+            #[cfg(target_os = "linux")]
+            protect_child_on_parent_exit(&mut command);
             command.env_clear();
+            command.env("MESH_EXECUTION_ID", hex::encode(&task.execution_id));
             for name in [
                 "PATH",
                 "HOME",
@@ -124,10 +133,7 @@ pub async fn execute(
                 }
             }
 
-            let child = if lease
-                .borrow()
-                .is_none_or(|deadline| deadline <= Instant::now())
-            {
+            let child = if lease.borrow().is_none_or(|deadline| deadline.expired()) {
                 Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "assignment stopped before process start",
@@ -136,7 +142,19 @@ pub async fn execute(
                 limits.attach(&mut command).and_then(|()| command.spawn())
             };
             match child {
-                Err(error) => result.error = format!("starting command: {error}"),
+                Err(error) => {
+                    result.failure = if error.kind() == io::ErrorKind::Interrupted {
+                        FailureClass::Interrupted
+                    } else if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) {
+                        FailureClass::ApplicationExit
+                    } else {
+                        FailureClass::WorkerError
+                    } as i32;
+                    result.error = format!("starting command: {error}");
+                }
                 Ok(mut child) => {
                     let mut group = ProcessGroup(child.id());
                     let mut stdout = child.stdout.take().expect("piped stdout");
@@ -158,6 +176,7 @@ pub async fn execute(
                             tokio::select! {
                                 exit = child.wait() => break exit,
                                 () = wait_for_stop(&mut lease) => {
+                                    result.failure = FailureClass::Interrupted as i32;
                                     result.error = "assignment stopped by cancellation or lease deadline".into();
                                     group.stop();
                                     limits.kill().await;
@@ -184,6 +203,7 @@ pub async fn execute(
                     }
 
                     if io_failed && result.error.is_empty() {
+                        result.failure = FailureClass::WorkerError as i32;
                         result.error = "subprocess output capture was incomplete".into();
                     }
                     logs = JobLogs {
@@ -208,6 +228,7 @@ pub async fn execute(
         outputs: Vec::new(),
         execution_metadata: None,
         result_manifest: None,
+        execution_id: task.execution_id,
     }
 }
 
@@ -239,13 +260,54 @@ impl Drop for ProcessGroup {
     }
 }
 
-pub(crate) async fn wait_for_stop(lease: &mut watch::Receiver<Option<Instant>>) {
+#[cfg(target_os = "linux")]
+fn protect_child_on_parent_exit(command: &mut Command) {
+    let parent = std::process::id();
+    // SAFETY: the child-side hook uses only direct system calls before exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl Deadline {
+    pub(crate) fn new(monotonic: Instant, wall: SystemTime, ttl: Duration) -> Self {
+        Self {
+            monotonic: monotonic + ttl,
+            wall: wall + ttl,
+        }
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        Instant::now() >= self.monotonic || SystemTime::now() >= self.wall
+    }
+}
+
+pub(crate) async fn wait_for_stop(lease: &mut watch::Receiver<Option<Deadline>>) {
     loop {
         let Some(deadline) = *lease.borrow_and_update() else {
             return;
         };
+        if deadline.expired() {
+            return;
+        }
+        // The wall-clock check expires leases across sleep on platforms where
+        // the monotonic clock pauses during system suspend.
         tokio::select! {
-            () = tokio::time::sleep_until(deadline) => return,
+            () = tokio::time::sleep_until(deadline.monotonic.min(Instant::now() + Duration::from_millis(250))) => {},
             changed = lease.changed() => if changed.is_err() { return },
         }
     }
@@ -273,6 +335,20 @@ async fn capture(reader: &mut (impl AsyncRead + Unpin), output: &mut Capture) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_wall_clock_expiry_stops_a_lease_before_the_monotonic_deadline() {
+        let deadline = Deadline {
+            monotonic: Instant::now() + Duration::from_secs(300),
+            wall: SystemTime::now() - Duration::from_secs(1),
+        };
+        let (_sender, mut lease) = watch::channel(Some(deadline));
+        assert!(
+            timeout(Duration::from_millis(50), wait_for_stop(&mut lease))
+                .await
+                .is_ok()
+        );
+    }
 
     #[tokio::test]
     async fn drains_output_after_reaching_the_limit() {

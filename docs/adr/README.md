@@ -8,5 +8,6 @@
 | [0004. Persist resource reservations with assignments](0004-resource-reservations.md) | Accepted |
 | [0005. Separate deterministic scheduling policy from orchestration](0005-policy-orchestration-boundary.md) | Accepted |
 | [0006. Content-addressed artifacts and bounded worker caches](0006-content-addressed-artifacts.md) | Accepted |
+| [0007. Attempt recovery and application checkpoints](0007-attempt-recovery-and-application-checkpoints.md) | Accepted |
 
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.
