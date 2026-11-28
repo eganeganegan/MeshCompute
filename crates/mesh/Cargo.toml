@@ -1,0 +1,26 @@
+[package]
+name = "mesh"
+description = "MeshCompute controller, worker daemon, and operator CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+hex = "0.4"
+libc.workspace = true
+mesh-hardware.workspace = true
+mesh-protocol = { path = "../mesh-protocol", version = "0.1.0" }
+prost.workspace = true
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2.6"
+tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic.workspace = true
+
+[lints]
+workspace = true

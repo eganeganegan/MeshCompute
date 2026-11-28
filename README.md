@@ -1,19 +1,32 @@
 # MeshCompute
 
-MeshCompute is a Rust project for pooling heterogeneous machines for scientific and general-purpose batch computing. Its design uses explicit platform and backend compatibility to place work on macOS and Linux across CPU architectures and accelerator vendors.
+MeshCompute is a Rust project for bringing different, or heterogenous, machines for scientific and general-purpose batch computing. Its design uses explicit platform and backend compatibility to place work on macOS and Linux across CPU architectures and accelerator vendors.
 
-The current workspace provides a local worker inspection command. It identifies the worker executable's OS and architecture, estimates available CPU parallelism, and reports total system memory when visible.
+MeshCompute runs native batch commands on registered macOS and Linux workers. The controller persists its worker registry, queue, jobs, and results in SQLite. The worker also provides a local hardware inspection command.
 
-## Quick start
+## Run a local cluster
 
-Install Rust 1.85 or newer with Cargo. The workspace currently needs no accelerator SDKs, server, or credentials.
+Install Rust 1.85 or newer and a C toolchain for the bundled SQLite dependency. The Protobuf build uses a bundled compiler.
 
 ```sh
 cargo build --locked --workspace
-cargo run --locked --quiet -p mesh-worker -- inspect
+export MESH_OPERATOR_TOKEN=$(openssl rand -hex 32)
+export MESH_WORKER_TOKEN=$(openssl rand -hex 32)
+
+target/debug/mesh controller start --db mesh.db &
+target/debug/mesh worker start --controller http://127.0.0.1:50051 --name first &
+target/debug/mesh worker start --controller http://127.0.0.1:50051 --name second &
+
+target/debug/mesh nodes
+target/debug/mesh submit -- echo "hello"
+target/debug/mesh jobs
 ```
 
-The command writes one JSON record to stdout. For scripts that consume the report, see the [field and exit status contract](docs/design/worker-inspection.md).
+Wait for both workers to appear online in `mesh nodes`. Use the ID printed by `mesh submit` with `mesh inspect JOB_ID`, `mesh logs JOB_ID`, or `mesh cancel JOB_ID`. Stop the background services when finished.
+
+Commands run under the worker's OS account. Use dedicated workers within a trusted cluster. For other machines, configure TLS and use the CA certificate on each client. See the [runtime guide](docs/design/native-runtime.md) for setup, job states, and restart behavior.
+
+For local discovery, run `cargo run --locked --quiet -p mesh-worker -- inspect`. See the [field and exit status contract](docs/design/worker-inspection.md).
 
 ## Development
 

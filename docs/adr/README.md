@@ -4,5 +4,6 @@
 | --- | --- |
 | [0001. Controller-owned state and a versioned RPC boundary](0001-controller-owned-state-and-rpc.md) | Accepted design |
 | [0002. Explicit execution compatibility](0002-explicit-execution-compatibility.md) | Accepted design |
+| [0003. Worker leases, attempt fencing, and native command retries](0003-native-job-leases.md) | Accepted |
 
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.

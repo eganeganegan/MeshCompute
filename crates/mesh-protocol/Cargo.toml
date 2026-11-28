@@ -1,0 +1,18 @@
+[package]
+name = "mesh-protocol"
+description = "Versioned MeshCompute control protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-build = "0.12"
+
+[lints]
+workspace = true

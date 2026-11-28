@@ -4,36 +4,34 @@
 
 | Component | Responsibility |
 | --- | --- |
+| `mesh` | Controller, SQLite state, worker daemon, subprocess execution, and operator CLI. |
+| `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
 | `mesh-hardware` | Discover CPU parallelism, executable platform, and system memory through native facilities. |
 | `mesh-worker` | Expose local discovery as a versioned JSON record through `mesh-worker inspect`. |
 
-The worker depends on discovery. Add controller, protocol, execution, or storage crates when their first callers and tests land.
-
-## Planned cluster architecture
-
 ```mermaid
 flowchart TD
-    Client["CLI and language clients"] -->|"Submit and query"| Controller["Controller"]
-    Controller -->|"Commit task and lease state"| SQLite["SQLite"]
-    Worker["Worker daemon"] -->|"Register, renew and report via gRPC"| Controller
-    Worker -->|"Read inputs and publish outputs"| Artifacts["Artifact store"]
-    Worker -->|"Run compatible tasks"| Backend["Native, Wasm or GPU backend"]
-    Telemetry["Telemetry and monitoring"] -->|"Read metrics and state"| Controller
+    Operator["Operator CLI"] -->|"Submit, inspect, cancel via gRPC"| Controller["Controller"]
+    Worker["Worker daemon"] -->|"Register, heartbeat, acquire, report via gRPC"| Controller
+    Controller -->|"Persist workers, jobs, and results"| SQLite["SQLite"]
+    Worker -->|"Launch and supervise"| Native["Native subprocess group"]
 ```
 
 ### Control plane and execution
 
-- The controller will own worker registration, liveness, task state, and lease fencing. Tokio and Tonic will serve a versioned Protobuf API. SQLite will hold the initial single-controller state. Keep database operations off Tokio networking threads.
-- Workers will connect outbound for registration, work acquisition, and result reporting. Start with bounded in-flight work, backoff on saturated or disconnected controllers, and short database transactions. Keep artifact bytes off the lease and heartbeat paths.
-- The scheduler will filter on backend, OS, architecture, ABI, device capability, and resource constraints before scoring eligible workers. Add locality and measured performance estimates after basic scheduling is observable.
-- Native workloads will use Rust-managed subprocesses and explicit executable artifacts. Use argument vectors, bounded logs, cancellation, and explicit environment policy. Portable CPU workloads will use Wasmtime with explicit resource and host-access limits. Build and probe Metal, CUDA, and HIP backends independently.
-- Persist attempt identities with leases. Lease expiry permits retry and can cause duplicate execution. Fence stale attempts at completion and document the implications for workloads with external side effects.
+- Tokio and Tonic serve authenticated operator and worker APIs. Worker IDs derive from private per-worker keys. A session nonce identifies a running daemon and fences another daemon using the same identity.
+- The worker connects outbound and acquires one task at a time. The controller selects the oldest compatible queued task by requested OS and architecture. The command resolves on the worker's filesystem and uses that system's installed ABI.
+- SQLite in WAL mode holds job state and logs. A single blocking database slot serializes transactions outside the Tokio executor. Acquiring the same assignment and repeating an acknowledged result are safe to retry.
+- A lease fences reports by worker and attempt. When a lease expires, the controller records a lost job or requeues it if the submitter authorized another attempt. A worker also stops its process group on its local lease deadline.
+- The [runtime guide](docs/design/native-runtime.md) describes worker enrollment, TLS, allowed transitions, and operational limits.
+
+## Planned subsystems
 
 ### Data, reproducibility, and security
 
 - Identify immutable inputs and outputs by content digest. Verify them at transfer boundaries and publish output references with the accepted attempt. Use bounded local caches with benefit measured against transfer and recompute cost.
 - Workflow definitions should capture dependency edges, input digests, backend constraints, seed and parameters where applicable, and environment provenance. Track the selected backend and toolchain for each attempt. Numerical agreement across backends requires explicit tolerances and validation.
-- Authenticate workers and clients before allowing network submission or remote execution. Keep controller, worker enrollment, and artifact access within explicit trust boundaries. Document the execution isolation assumptions of each backend before enabling it.
+- Expand current worker and operator authentication with managed enrollment and credential rotation. Keep future artifact access within explicit trust boundaries. Define execution isolation requirements for each new backend.
 - Keep PyO3, C ABI, and Axum interfaces downstream of a stable client API. Build the TypeScript monitoring interface once identifiers, state transitions, and telemetry semantics are stable.
 
 ### Performance envelope

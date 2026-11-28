@@ -16,4 +16,4 @@ Peer-to-peer task ownership would require coordination across consumer nodes and
 
 ## Consequences
 
-Initial deployments have one controller failure domain. Retain the database across restarts and measure write contention. Keep large artifact transfers outside control RPCs and introduce higher availability when its operational requirements are clear. The current workspace implements local inspection.
+Initial deployments have one controller failure domain. Retain the database across restarts and measure write contention. Keep large artifact transfers outside control RPCs and introduce higher availability when its operational requirements are clear. The native runtime implements this control plane for independent subprocesses.

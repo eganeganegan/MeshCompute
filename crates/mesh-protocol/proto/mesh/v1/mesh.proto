@@ -1,0 +1,135 @@
+syntax = "proto3";
+
+package mesh.v1;
+
+service WorkerService {
+  rpc Register(RegisterRequest) returns (Lease);
+  rpc Heartbeat(HeartbeatRequest) returns (Lease);
+  rpc Acquire(AcquireRequest) returns (Assignment);
+  rpc Report(ReportRequest) returns (Ack);
+  rpc Disconnect(DisconnectRequest) returns (Ack);
+}
+
+service OperatorService {
+  rpc Submit(SubmitRequest) returns (Job);
+  rpc ListJobs(ListJobsRequest) returns (JobList);
+  rpc GetJob(JobRequest) returns (Job);
+  rpc Logs(JobRequest) returns (JobLogs);
+  rpc Cancel(JobRequest) returns (Job);
+  rpc ListWorkers(ListWorkersRequest) returns (WorkerList);
+}
+
+message Ack {}
+message WorkerCredentials {
+  // The controller derives the worker ID from the persistent 32-byte secret.
+  bytes key = 1;
+  // A fresh 16-byte nonce identifies each worker process.
+  bytes session = 2;
+}
+message Capabilities {
+  string os = 1;
+  string arch = 2;
+  uint32 cpu_parallelism = 3;
+  optional uint64 system_memory_bytes = 4;
+}
+message RegisterRequest {
+  WorkerCredentials credentials = 1;
+  string name = 2;
+  Capabilities capabilities = 3;
+}
+message HeartbeatRequest { WorkerCredentials credentials = 1; }
+message AcquireRequest { WorkerCredentials credentials = 1; }
+message DisconnectRequest { WorkerCredentials credentials = 1; }
+message Lease {
+  string worker_id = 1;
+  uint32 valid_for_ms = 2;
+  uint32 heartbeat_every_ms = 3;
+  bool cancel_requested = 4;
+}
+message Platform {
+  string os = 1;
+  string arch = 2;
+}
+message Task {
+  // argv[0] resolves on the worker. The controller never interprets a shell.
+  repeated string argv = 1;
+  // Empty platform opts in to resolution on any worker.
+  Platform platform = 2;
+  uint32 max_attempts = 3;
+}
+message SubmitRequest {
+  Task task = 1;
+  // Optional 16-byte client-generated idempotency key.
+  bytes request_id = 2;
+}
+message Assignment {
+  AssignedTask task = 1;
+}
+message AssignedTask {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  repeated string argv = 3;
+  bool cancel_requested = 4;
+}
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;
+  JOB_STATE_RUNNING = 2;
+  JOB_STATE_CANCELLING = 3;
+  JOB_STATE_SUCCEEDED = 4;
+  JOB_STATE_FAILED = 5;
+  JOB_STATE_CANCELLED = 6;
+  JOB_STATE_LOST = 7;
+}
+message ResultSummary {
+  optional int32 exit_code = 1;
+  optional int32 signal = 2;
+  uint64 duration_ms = 3;
+  string error = 4;
+}
+message JobLogs {
+  bytes stdout = 1;
+  bytes stderr = 2;
+  bool stdout_truncated = 3;
+  bool stderr_truncated = 4;
+}
+message ReportRequest {
+  WorkerCredentials credentials = 1;
+  uint64 job_id = 2;
+  uint32 attempt = 3;
+  ResultSummary result = 4;
+  JobLogs logs = 5;
+}
+message Job {
+  uint64 id = 1;
+  JobState state = 2;
+  Task task = 3;
+  uint32 attempt = 4;
+  string worker_id = 5;
+  ResultSummary result = 6;
+  uint64 submitted_at_ms = 7;
+  string reason = 8;
+}
+message JobRequest { uint64 job_id = 1; }
+message ListJobsRequest {
+  uint32 limit = 1;
+  uint64 before_id = 2;
+}
+message JobList { repeated Job jobs = 1; }
+message ListWorkersRequest {
+  uint32 limit = 1;
+  string after_id = 2;
+}
+message Worker {
+  string id = 1;
+  string name = 2;
+  Capabilities capabilities = 3;
+  bool online = 4;
+  uint64 last_seen_at_ms = 5;
+}
+message WorkerList { repeated Worker workers = 1; }
+// Encoded in the gRPC status details for Mesh-generated failures.
+message ControllerError {
+  int32 grpc_code = 1;
+  string message = 2;
+}
