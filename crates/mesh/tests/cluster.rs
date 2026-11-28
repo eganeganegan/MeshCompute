@@ -1296,7 +1296,7 @@ fn fault_administrative_drain_and_graceful_worker_exit_finish_existing_work() {
         cluster.json(&["worker", "drain", &worker])["mode"],
         "draining"
     );
-    let queued = cluster.submit(&["/bin/true"]);
+    let queued = cluster.submit(&["/usr/bin/true"]);
     cluster.wait_for_job(running, "succeeded");
     assert_eq!(
         cluster.json(&["inspect", &queued.to_string()])["state"],
