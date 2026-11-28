@@ -6,7 +6,7 @@ Compatibility is a hard constraint: OS, architecture, backend, labels, reliabili
 
 ## Policy assumptions
 
-Let task `i` request resource vector `r_i`, worker `j` have available vector `a_j`, calibrated relative performance `p_j` (1000 is baseline), reliability `q_j` in successes per million, historical mean `h_ij`, non-local input bytes `b_ij`, and network rate `n_j`.
+Let task `i` request resource vector `r_i`, worker `j` have available vector `a_j`, calibrated relative performance `p_j` (1000 is baseline), reliability `q_j` in successes per million, historical mean `h_ij`, non-local input bytes `b_ij`, non-local artifact count `k_ij`, network rate `n_j`, measured latency `l_j`, and bytes already queued for transfer `x_j`.
 
 The compute prediction is
 
@@ -15,7 +15,7 @@ base_ij = h_ij when sampled, otherwise ceil(estimate_i * 1000 / p_j)
 C_ij = ceil(base_ij * 1,000,000 / q_j)
 ```
 
-and transfer time is `T_ij = ceil(1000 * b_ij / n_j)`. Arithmetic is saturating integer arithmetic to avoid platform-dependent floating-point tie behavior.
+and transfer time is `T_ij = ceil(1000 * (b_ij + x_j) / n_j) + k_ij * l_j`. Fully cached inputs have zero transfer cost and do not inherit existing transfer pressure. Arithmetic is saturating integer arithmetic to avoid platform-dependent floating-point tie behavior.
 
 - **FIFO** orders ready tasks by `(submitted_at, task_id)` and uses stable worker order.
 - **Round-robin** rotates stable worker order from the supplied cursor. The controller should persist or derive the cursor when it adopts this policy.
@@ -28,6 +28,10 @@ and transfer time is `T_ij = ceil(1000 * b_ij / n_j)`. Arithmetic is saturating 
 - **Aging** uses `effective_priority = priority + floor(wait_ms / aging_interval_ms)`, then FIFO, preventing an indefinitely waiting eligible task from being overtaken forever.
 
 External code can implement `SchedulingPolicy` for a user-defined policy while reusing the public normalized input types. Custom policies must provide their own deterministic tie-breaks if reproducibility is required.
+
+## Live artifact placement
+
+The controller keeps FIFO task ordering and compares currently eligible workers for each task with declared inputs. It sums the estimated compute and transfer time, breaking ties by worker ID. Worker heartbeat snapshots supply cache contents, bandwidth, startup latency, and active download bytes. The controller deduplicates input digests and includes directory members in the estimate. Optional floating-point calibration scales a one-second compute baseline. Tasks without declared inputs retain the existing pull behavior.
 
 ## Job arrays
 

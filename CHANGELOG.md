@@ -4,6 +4,10 @@
 
 ### Added
 
+- Content-addressed SHA-256 artifacts covering files, directory manifests, executables, workflow metadata, checkpoints, and task-result manifests, with chunked streaming, resumable partials, integrity verification, atomic publication, deduplication, and configurable raw or RLE transfer encoding.
+- Bounded worker-local LRU caches with pinning, garbage collection, concurrent access, inventory and transfer metrics, safe isolated task staging, declared output collection, and persisted artifact results.
+- Data-locality prediction incorporating cached bytes and artifact counts, measured bandwidth and latency, and existing transfer pressure, including placement where a slower cached worker wins.
+
 - A controller-independent deterministic scheduling engine with FIFO, round-robin, weighted round-robin, least-loaded, bin-packing, predicted-completion, priority, conservative-backfill, and aging policies with placement explanations.
 - Bounded lazy job-array submission with configurable concurrency, per-member retry, progress aggregation, and partial terminal results.
 - A seeded discrete-event policy simulator covering heterogeneous performance, network delay, failures, contention, burst arrivals, dynamic workers, and scheduling overhead, with reproducible comparison metrics.

@@ -39,6 +39,17 @@ mesh submit --requires gromacs -- gmx --version
 
 Use the [hardware and resources guide](docs/design/hardware-resources.md) for inventory, worker concurrency, calibration, and Linux enforcement.
 
+## Artifacts and distributed caches
+
+```sh
+digest=$(target/debug/mesh artifact put ./large-input.dat | jq -r .digest)
+target/debug/mesh submit --input "$digest=inputs/data" --output results.json \
+  -- solver inputs/data results.json
+target/debug/mesh artifact inventory
+```
+
+Uploads and downloads are chunked, resumable, integrity-checked, and atomically published. Workers maintain bounded LRU caches and stage inputs in isolated work directories. Directory inputs use manifests instead of archive extraction. See the [artifact guide](docs/design/artifacts.md).
+
 ## Scheduling and job arrays
 
 The policy library provides FIFO, round-robin, weighted round-robin, least-loaded, resource-aware bin packing, earliest predicted completion, priority, conservative backfilling, and aging. Compare them with a deterministic discrete-event workload:

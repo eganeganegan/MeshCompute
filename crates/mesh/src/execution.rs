@@ -20,6 +20,7 @@ pub async fn execute(
     task: AssignedTask,
     mut lease: watch::Receiver<Option<Instant>>,
     cgroup_root: Option<PathBuf>,
+    working_directory: Option<PathBuf>,
 ) -> ReportRequest {
     let started = Instant::now();
     let mut result = ResultSummary::default();
@@ -37,7 +38,18 @@ pub async fn execute(
         Err(error) => result.error = format!("configuring Linux resource limits: {error}"),
         Ok(None) => result.error = "assignment stopped before process start".into(),
         Ok(Some(limits)) => {
-            let mut command = Command::new(&task.argv[0]);
+            let executable = std::path::Path::new(&task.argv[0]);
+            let executable = working_directory
+                .as_ref()
+                .filter(|_| executable.is_relative() && task.argv[0].contains('/'))
+                .map_or_else(
+                    || executable.to_path_buf(),
+                    |directory| directory.join(executable),
+                );
+            let mut command = Command::new(executable);
+            if let Some(directory) = working_directory {
+                command.current_dir(directory);
+            }
             command
                 .args(&task.argv[1..])
                 .stdin(Stdio::null())
@@ -193,6 +205,9 @@ pub async fn execute(
         attempt: task.attempt,
         result: Some(result),
         logs: Some(logs),
+        outputs: Vec::new(),
+        execution_metadata: None,
+        result_manifest: None,
     }
 }
 
@@ -224,7 +239,7 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn wait_for_stop(lease: &mut watch::Receiver<Option<Instant>>) {
+pub(crate) async fn wait_for_stop(lease: &mut watch::Receiver<Option<Instant>>) {
     loop {
         let Some(deadline) = *lease.borrow_and_update() else {
             return;

@@ -6,7 +6,8 @@ use std::{
 };
 
 use mesh_protocol::v1::{
-    AssignedTask, Attempt, Capabilities, Job, JobLogs, JobState, ReportRequest, Task, Worker,
+    ArtifactCacheInventory, ArtifactResults, AssignedTask, Attempt, Capabilities, Job, JobLogs,
+    JobState, ReportRequest, Task, Worker,
 };
 use prost::Message;
 use rusqlite::{
@@ -30,8 +31,7 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const JOB_COLUMNS: &str =
-    "id, state, task, attempt, worker_id, result, submitted_at, reason, reservation";
+const JOB_COLUMNS: &str = "id, state, task, attempt, worker_id, result, submitted_at, reason, reservation, artifact_results";
 const QUEUED: i32 = JobState::Queued as i32;
 const RUNNING: i32 = JobState::Running as i32;
 const CANCELLING: i32 = JobState::Cancelling as i32;
@@ -80,16 +80,23 @@ impl Store {
         let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
-        } else if version > 2 {
+        } else if version > 3 {
             bail!("unsupported Mesh database schema version {version}");
-        }
-        if version < 2 {
-            tx.execute_batch(
-                "ALTER TABLE jobs ADD COLUMN reservation BLOB;
-                 DROP INDEX one_active_job_per_worker;
-                 CREATE INDEX jobs_active_worker ON jobs(worker_id) WHERE state IN (2, 3);
-                 PRAGMA user_version = 2;",
-            )?;
+        } else {
+            if version < 2 {
+                tx.execute_batch(
+                    "ALTER TABLE jobs ADD COLUMN reservation BLOB;
+                     DROP INDEX one_active_job_per_worker;
+                     CREATE INDEX jobs_active_worker ON jobs(worker_id) WHERE state IN (2, 3);
+                     PRAGMA user_version = 2;",
+                )?;
+            }
+            if version < 3 {
+                tx.execute_batch(
+                    "ALTER TABLE jobs ADD COLUMN artifact_results BLOB;
+                     PRAGMA user_version = 3;",
+                )?;
+            }
         }
         tx.commit()?;
         Ok(Self { conn, _lock: lock })
@@ -153,12 +160,27 @@ impl Store {
         ttl: i64,
         id: &str,
         session: &[u8],
+        cache: Option<ArtifactCacheInventory>,
     ) -> Result<Vec<Attempt>> {
         self.write(now, |tx| {
+            let mut caps: Capabilities = tx
+                .query_row(
+                    "SELECT caps FROM workers WHERE id=?1 AND session=?2 AND expires_at > ?3",
+                    params![id, session, now],
+                    |row| message(row, 0),
+                )
+                .optional()?
+                .ok_or(Error::Rpc(
+                    Code::FailedPrecondition,
+                    "worker session is not live",
+                ))?;
+            if cache.is_some() {
+                caps.cache = cache;
+            }
             let changed = tx.execute(
-                "UPDATE workers SET seen_at=?1, expires_at=?2
+                "UPDATE workers SET seen_at=?1, expires_at=?2, caps=?5
                  WHERE id=?3 AND session=?4 AND expires_at > ?1",
-                params![now, now + ttl, id, session],
+                params![now, now + ttl, id, session, caps.encode_to_vec()],
             )?;
             live(changed == 1)?;
             cancellations(tx, id)
@@ -247,6 +269,7 @@ impl Store {
                 .map(|job| job.reservation.unwrap_or_else(resources::legacy_reservation))
                 .collect();
             let candidate = {
+                let mut peers = None;
                 let mut stmt = tx.prepare_cached(
                     "SELECT j.id, j.task FROM jobs j JOIN workers w ON w.id=?1
                      WHERE j.state=1 AND (j.os IS NULL OR
@@ -260,10 +283,26 @@ impl Store {
                     if known.is_none() && task.resources.is_some() {
                         continue;
                     }
-                    if let Some(reservation) = resources::reserve(&capacity, &reservations, task.resources.as_ref()) {
-                        candidate = Some((row.get::<_, i64>(0)?, reservation));
-                        break;
+                    let Some(reservation) = resources::reserve(&capacity, &reservations, task.resources.as_ref()) else { continue; };
+                    if !task.inputs.is_empty() || !task.outputs.is_empty() {
+                        if known.is_none() || !artifact_worker_can_run(tx, id, &task)? {
+                            continue;
+                        }
+                        if !task.inputs.is_empty() {
+                            if peers.is_none() {
+                                peers = Some(placement_workers(tx, now)?);
+                            }
+                            let workers = peers.as_deref().unwrap_or_default();
+                            let best = workers.iter()
+                                .filter(|peer| peer.eligible(&task))
+                                .min_by_key(|peer| (peer.estimate(&task), &peer.id));
+                            if best.is_some_and(|peer| peer.id != id) {
+                                continue;
+                            }
+                        }
                     }
+                    candidate = Some((row.get::<_, i64>(0)?, reservation));
+                    break;
                 }
                 candidate
             };
@@ -287,6 +326,12 @@ impl Store {
         let summary = request.result.as_ref().expect("validated report summary");
         let result = summary.encode_to_vec();
         let logs = request.logs.expect("validated report logs").encode_to_vec();
+        let artifacts = ArtifactResults {
+            outputs: request.outputs,
+            execution_metadata: request.execution_metadata,
+            result_manifest: request.result_manifest,
+        }
+        .encode_to_vec();
         let finished = if summary.exit_code == Some(0) && summary.error.is_empty() {
             JobState::Succeeded
         } else {
@@ -294,15 +339,35 @@ impl Store {
         };
         self.write(now, |tx| {
             require_live(tx, now, id, session)?;
+            if !artifacts.is_empty() {
+                let task = tx.query_row(
+                    "SELECT task FROM jobs WHERE id=?1 AND attempt=?2 AND worker_id=?3",
+                    params![request.job_id as i64, request.attempt, id],
+                    |row| message::<Task>(row, 0),
+                ).optional()?.ok_or(Error::Rpc(Code::FailedPrecondition, "assignment is no longer active"))?;
+                let collected = ArtifactResults::decode(artifacts.as_slice()).expect("locally encoded results");
+                let mut paths = std::collections::HashSet::new();
+                if collected.outputs.iter().any(|output| {
+                    !paths.insert(&output.path) || !task.outputs.iter().any(|declared| {
+                        declared.path == output.path && output.artifact.as_ref().is_some_and(|value| {
+                            value.kind == declared.kind || value.kind == mesh_protocol::v1::ArtifactKind::DirectoryManifest as i32
+                        })
+                    })
+                }) {
+                    return Err(Error::Rpc(Code::InvalidArgument, "report contains undeclared or duplicate outputs"));
+                }
+            }
             let change = tx.execute(
-                "UPDATE jobs SET state=CASE WHEN state=?1 THEN ?2 ELSE ?3 END, result=?4, logs=?5
-                 WHERE id=?6 AND attempt=?7 AND worker_id=?8 AND state IN (2,3)",
+                "UPDATE jobs SET state=CASE WHEN state=?1 THEN ?2 ELSE ?3 END, result=?4, logs=?5,
+                    artifact_results=?6
+                 WHERE id=?7 AND attempt=?8 AND worker_id=?9 AND state IN (2,3)",
                 params![
                     CANCELLING,
                     CANCELLED,
                     finished as i32,
                     result,
                     logs,
+                    artifacts,
                     request.job_id as i64,
                     request.attempt,
                     id
@@ -313,8 +378,15 @@ impl Store {
             }
             let duplicate: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND attempt=?2 AND worker_id=?3
-                    AND state IN (4,5,6) AND result=?4 AND logs=?5)",
-                params![request.job_id as i64, request.attempt, id, result, logs],
+                    AND state IN (4,5,6) AND result=?4 AND logs=?5 AND coalesce(artifact_results, X'')=?6)",
+                params![
+                    request.job_id as i64,
+                    request.attempt,
+                    id,
+                    result,
+                    logs,
+                    artifacts
+                ],
                 |row| row.get(0),
             )?;
             if duplicate {
@@ -433,6 +505,125 @@ fn cancellations(conn: &Connection, id: &str) -> Result<Vec<Attempt>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+struct PlacementWorker {
+    id: String,
+    caps: Capabilities,
+    reservations: Vec<mesh_protocol::v1::Reservation>,
+    capacity: mesh_protocol::v1::ResourceCapacity,
+    cached: std::collections::HashMap<String, u64>,
+    compute_rate: f64,
+}
+
+impl PlacementWorker {
+    fn eligible(&self, task: &Task) -> bool {
+        let Some(cache) = self.caps.cache.as_ref() else {
+            return false;
+        };
+        capacity_fits(cache, task)
+            && task.platform.as_ref().is_none_or(|platform| {
+                (platform.os.is_empty() || platform.os == self.caps.os)
+                    && (platform.arch.is_empty() || platform.arch == self.caps.arch)
+            })
+            && resources::reserve(&self.capacity, &self.reservations, task.resources.as_ref())
+                .is_some()
+    }
+
+    fn estimate(&self, task: &Task) -> u64 {
+        let cache = self.caps.cache.as_ref().expect("eligible cache");
+        let mut missing_bytes = 0u64;
+        let mut missing_count = 0u32;
+        let mut seen = std::collections::HashSet::new();
+        for input in staging_objects(task) {
+            if seen.insert(&input.digest) && self.cached.get(&input.digest) != Some(&input.size) {
+                missing_bytes = missing_bytes.saturating_add(input.size);
+                missing_count += 1;
+            }
+        }
+        // A fixed baseline until workload-specific duration history is available.
+        let compute_ms = (1_000.0 * 1_000_000_000.0 / self.compute_rate).ceil() as u64;
+        compute_ms.saturating_add(mesh_scheduler::estimate_transfer_ms(
+            missing_bytes,
+            missing_count,
+            cache.bandwidth_bytes_per_second.unwrap_or(32 << 20),
+            cache.latency_ms.unwrap_or(5),
+            cache.active_transfer_bytes,
+        ))
+    }
+}
+
+fn capacity_fits(cache: &ArtifactCacheInventory, task: &Task) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let bytes = staging_objects(task)
+        .filter(|artifact| seen.insert(&artifact.digest))
+        .fold(0u64, |bytes, artifact| bytes.saturating_add(artifact.size));
+    cache
+        .capacity_bytes
+        .is_none_or(|capacity| bytes <= capacity)
+}
+
+fn staging_objects(task: &Task) -> impl Iterator<Item = &mesh_protocol::v1::ArtifactDescriptor> {
+    task.staging_objects.iter().chain(
+        task.inputs
+            .iter()
+            .filter_map(|input| input.artifact.as_ref()),
+    )
+}
+
+fn artifact_worker_can_run(tx: &Transaction<'_>, id: &str, task: &Task) -> Result<bool> {
+    let caps: Capabilities = tx.query_row("SELECT caps FROM workers WHERE id=?1", [id], |row| {
+        message(row, 0)
+    })?;
+    Ok(caps
+        .cache
+        .as_ref()
+        .is_some_and(|cache| capacity_fits(cache, task)))
+}
+
+fn placement_workers(tx: &Transaction<'_>, now: i64) -> Result<Vec<PlacementWorker>> {
+    let mut stmt = tx.prepare_cached("SELECT id, caps FROM workers WHERE expires_at > ?1")?;
+    let rows = stmt.query_map([now], |row| {
+        Ok((row.get::<_, String>(0)?, message::<Capabilities>(row, 1)?))
+    })?;
+    let mut reservations =
+        tx.prepare_cached("SELECT reservation FROM jobs WHERE worker_id=?1 AND state IN (2,3)")?;
+    let mut workers = Vec::new();
+    for row in rows {
+        let (id, caps) = row?;
+        let Some(cache) = caps.cache.as_ref() else {
+            continue;
+        };
+        let active = reservations
+            .query_map([&id], |row| {
+                Ok(optional_message(row, 0)?.unwrap_or_else(resources::legacy_reservation))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let compute_rate = serde_json::from_slice::<serde_json::Value>(&caps.calibration_json)
+            .ok()
+            .and_then(|value| value["floating_point_ops_per_second"].as_f64())
+            .filter(|rate| *rate > 0.0)
+            .unwrap_or(1_000_000_000.0);
+        let cached = cache
+            .artifacts
+            .iter()
+            .map(|artifact| (artifact.digest.clone(), artifact.size))
+            .collect();
+        let capacity = resources::capacity(Capabilities {
+            capacity: caps.capacity.clone(),
+            cpu_parallelism: caps.cpu_parallelism,
+            ..Default::default()
+        });
+        workers.push(PlacementWorker {
+            id,
+            caps,
+            reservations: active,
+            capacity,
+            cached,
+            compute_rate,
+        });
+    }
+    Ok(workers)
+}
+
 fn read_job(conn: &Connection, id: i64) -> Result<Job> {
     conn.query_row(
         &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id=?1"),
@@ -444,16 +635,27 @@ fn read_job(conn: &Connection, id: i64) -> Result<Job> {
 }
 
 fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
+    let artifacts: Option<ArtifactResults> = optional_message(row, 9)?;
+    let mut task: Task = message(row, 2)?;
+    task.staging_objects.clear();
     Ok(Job {
         id: row.get::<_, i64>(0)? as u64,
         state: row.get(1)?,
-        task: Some(message(row, 2)?),
+        task: Some(task),
         attempt: row.get(3)?,
         worker_id: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         result: optional_message(row, 5)?,
         submitted_at_ms: row.get::<_, i64>(6)? as u64,
         reason: row.get(7)?,
         reservation: optional_message(row, 8)?,
+        outputs: artifacts
+            .as_ref()
+            .map(|value| value.outputs.clone())
+            .unwrap_or_default(),
+        execution_metadata: artifacts
+            .as_ref()
+            .and_then(|value| value.execution_metadata.clone()),
+        result_manifest: artifacts.and_then(|value| value.result_manifest),
     })
 }
 
@@ -465,6 +667,8 @@ fn assignment(row: &Row<'_>) -> rusqlite::Result<AssignedTask> {
         argv: task.argv,
         attempt: row.get(3)?,
         reservation: optional_message(row, 4)?,
+        inputs: task.inputs,
+        outputs: task.outputs,
     })
 }
 
@@ -519,6 +723,7 @@ mod tests {
                     }),
                     max_attempts: 2,
                     resources: None,
+                    ..Default::default()
                 },
                 None,
             )
@@ -542,6 +747,7 @@ mod tests {
                 ..Default::default()
             }),
             logs: Some(JobLogs::default()),
+            ..Default::default()
         };
         assert!(matches!(
             store.report(22, worker, &old, report.clone()),
@@ -580,6 +786,7 @@ mod tests {
             platform: None,
             max_attempts: 1,
             resources: None,
+            ..Default::default()
         };
         let job = store.submit(11, task, None).unwrap();
         assert!(
@@ -607,12 +814,95 @@ mod tests {
     }
 
     #[test]
+    fn acquisition_prefers_cached_inputs_and_does_not_wait_for_expired_workers() {
+        use mesh_protocol::v1::{ArtifactDescriptor, ArtifactInput, ArtifactKind};
+        let directory = DatabaseDirectory::new();
+        let mut store = Store::open(&directory.0.join("test.db")).unwrap();
+        let object = ArtifactDescriptor {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size: 64 << 20,
+            kind: ArtifactKind::Input as i32,
+        };
+        let caps = |cached, compute_rate| Capabilities {
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            cpu_parallelism: 1,
+            calibration_json: serde_json::to_vec(&serde_json::json!({
+                "floating_point_ops_per_second": compute_rate,
+            }))
+            .unwrap(),
+            cache: Some(ArtifactCacheInventory {
+                capacity_bytes: Some(1 << 30),
+                artifacts: if cached {
+                    vec![object.clone()]
+                } else {
+                    Vec::new()
+                },
+                bandwidth_bytes_per_second: Some(1 << 20),
+                latency_ms: Some(40),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let session = [3; 16];
+        store
+            .register(1, 100, "fast", &session, "", &caps(false, 2_000_000_000u64))
+            .unwrap();
+        store
+            .register(1, 10, "cached", &session, "", &caps(true, 500_000_000u64))
+            .unwrap();
+        let task = Task {
+            argv: vec!["echo".into()],
+            max_attempts: 1,
+            inputs: vec![ArtifactInput {
+                artifact: Some(object.clone()),
+                path: "data.bin".into(),
+                executable: false,
+            }],
+            ..Default::default()
+        };
+        let first = store.submit(2, task.clone(), None).unwrap().id;
+        assert!(
+            store
+                .acquire(3, "fast", &session, Some(&[]))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .acquire(4, "cached", &session, Some(&[]))
+                .unwrap()
+                .unwrap()
+                .job_id,
+            first
+        );
+        let second = store.submit(5, task, None).unwrap().id;
+        assert_eq!(
+            store
+                .acquire(12, "fast", &session, Some(&[]))
+                .unwrap()
+                .unwrap()
+                .job_id,
+            second
+        );
+    }
+
+    #[test]
     fn migrates_v1_and_restores_reservations_after_restart() {
         use mesh_protocol::v1::{ResourceCapacity, ResourceRequest};
         let directory = DatabaseDirectory::new();
         let path = directory.0.join("test.db");
         let previous = Connection::open(&path).unwrap();
         previous.execute_batch(include_str!("schema.sql")).unwrap();
+        previous
+            .execute_batch(
+                "ALTER TABLE jobs DROP COLUMN artifact_results;
+             ALTER TABLE jobs DROP COLUMN reservation;
+             DROP INDEX jobs_active_worker;
+             CREATE UNIQUE INDEX one_active_job_per_worker ON jobs(worker_id) WHERE state IN (2, 3);
+             PRAGMA user_version = 1;",
+            )
+            .unwrap();
         let legacy_task = Task {
             argv: vec!["echo".into()],
             max_attempts: 1,
@@ -657,6 +947,7 @@ mod tests {
                 memory_bytes: 8,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         let large = store.submit(11, task.clone(), None).unwrap().id;
         let waiting = store.submit(11, task, None).unwrap().id;
@@ -700,7 +991,7 @@ mod tests {
         );
         store.cancel(16, large as i64).unwrap();
         assert_eq!(
-            store.heartbeat(17, 100, "test", &session).unwrap(),
+            store.heartbeat(17, 100, "test", &session, None).unwrap(),
             std::slice::from_ref(&known[1])
         );
         store
@@ -717,6 +1008,7 @@ mod tests {
                         ..Default::default()
                     }),
                     logs: Some(JobLogs::default()),
+                    ..Default::default()
                 },
             )
             .unwrap();

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Algorithm, DataLocality, DependencyMap, ExecutionHistory, PendingTask, ResourceVector,
-    SchedulerInput, SchedulingPolicy, UserPolicy, Worker, WorkerStatistics,
+    Algorithm, DataLocality, DependencyMap, ExecutionHistory, Locality, PendingTask,
+    ResourceVector, SchedulerInput, SchedulingPolicy, UserPolicy, Worker, WorkerStatistics,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,9 +80,16 @@ impl Workload {
                 backend: if gpu { "cuda" } else { "native" }.into(),
                 required_labels: BTreeSet::new(),
                 input_bytes,
+                input_artifacts: 1,
             });
             let worker = if id % 3 == 0 { "cpu-wide" } else { "cpu-fast" };
-            locality.insert((id, worker.into()), input_bytes);
+            locality.insert(
+                (id, worker.into()),
+                Locality {
+                    cached_bytes: input_bytes,
+                    cached_artifacts: 1,
+                },
+            );
         }
         Self {
             name: format!("standard-{seed}-{task_count}"),
@@ -129,6 +136,8 @@ fn simulated_worker(
             performance_milli: performance,
             reliability_ppm: reliability,
             network_bytes_per_second: 100 << 20,
+            network_latency_ms: 2,
+            active_transfer_bytes: 0,
             weight: cpu,
             running: Vec::new(),
         },

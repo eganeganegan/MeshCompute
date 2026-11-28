@@ -15,6 +15,337 @@ const OPERATOR: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234567
 const WORKER: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd";
 
 #[test]
+fn stages_cached_inputs_collects_outputs_and_avoids_repeat_transfer() {
+    let mut cluster = Cluster::new();
+    cluster.worker_with_options("artifacts", &["--artifact-compression", "rle"]);
+    cluster.wait_for_nodes(1);
+    let input = cluster.dir.join("shared-input.bin");
+    fs::write(&input, vec![0x5a; 2 * 1024 * 1024]).unwrap();
+    let uploaded = cluster.json(&[
+        "artifact",
+        "put",
+        input.to_str().unwrap(),
+        "--compression",
+        "rle",
+    ]);
+    let digest = uploaded["digest"].as_str().unwrap();
+
+    let run = || {
+        let specification = format!("{digest}=data/shared.bin");
+        let response = cluster.json(&[
+            "submit",
+            "--input",
+            &specification,
+            "--output",
+            "size.txt",
+            "--",
+            "/bin/sh",
+            "-c",
+            "wc -c < data/shared.bin > size.txt",
+        ]);
+        cluster.wait_for_job(response["id"].as_u64().unwrap(), "succeeded")
+    };
+    let first = run();
+    assert_eq!(first["outputs"].as_array().unwrap().len(), 1);
+    assert!(first["execution_metadata"].is_object());
+    assert!(first["result_manifest"].is_object());
+    let bytes_after_first = cluster.json(&["artifact", "inventory"])["metrics"]["bytes_read"]
+        .as_u64()
+        .unwrap();
+
+    let second = run();
+    let bytes_after_second = cluster.json(&["artifact", "inventory"])["metrics"]["bytes_read"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(bytes_after_second, bytes_after_first);
+
+    let output_digest = second["outputs"][0]["artifact"]["digest"].as_str().unwrap();
+    let downloaded = cluster.dir.join("downloaded-size.txt");
+    cluster.exec(&[
+        "artifact",
+        "get",
+        output_digest,
+        "--output",
+        downloaded.to_str().unwrap(),
+    ]);
+    assert_eq!(fs::read_to_string(downloaded).unwrap().trim(), "2097152");
+
+    wait_until(|| {
+        let nodes = cluster.json(&["nodes"]);
+        (nodes[0]["capabilities"]["cache"]["cache_hits"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0)
+        .then_some(())
+    });
+}
+
+#[test]
+fn reuses_directory_outputs_as_inputs_and_runs_a_staged_executable() {
+    let mut cluster = Cluster::new();
+    cluster.worker("directories");
+    cluster.wait_for_nodes(1);
+    let directory = cluster.dir.join("input");
+    fs::create_dir_all(directory.join("nested")).unwrap();
+    fs::write(directory.join("nested/data"), b"mesh\n").unwrap();
+    let input = cluster.json(&["artifact", "put", directory.to_str().unwrap()]);
+    let script = cluster.dir.join("worker.sh");
+    fs::write(
+        &script,
+        b"#!/bin/sh\nmkdir -p results/nested\ncat source/nested/data > results/nested/data\n",
+    )
+    .unwrap();
+    let executable = cluster.json(&[
+        "artifact",
+        "put",
+        script.to_str().unwrap(),
+        "--kind",
+        "executable",
+    ]);
+    let specification = format!(
+        "{}=source,{}=worker.sh",
+        input["digest"].as_str().unwrap(),
+        executable["digest"].as_str().unwrap()
+    );
+    let job = cluster.json(&[
+        "submit",
+        "--input",
+        &specification,
+        "--output",
+        "results",
+        "--",
+        "./worker.sh",
+    ]);
+    let job = cluster.wait_for_job(job["id"].as_u64().unwrap(), "succeeded");
+    let manifest = &job["outputs"][0]["artifact"];
+    assert_eq!(manifest["kind"], "directory-manifest");
+    let specification = format!("{}=restored", manifest["digest"].as_str().unwrap());
+    let job = cluster.json(&[
+        "submit",
+        "--input",
+        &specification,
+        "--",
+        "/bin/cat",
+        "restored/nested/data",
+    ]);
+    let id = job["id"].as_u64().unwrap();
+    cluster.wait_for_job(id, "succeeded");
+    assert_eq!(cluster.logs(id).stdout, b"mesh\n");
+}
+
+#[tokio::test]
+async fn resumes_an_incomplete_upload_and_serves_concurrent_downloads() {
+    use mesh_protocol::v1::{
+        ArtifactChunk, ArtifactDescriptor, ArtifactKind,
+        artifact_service_client::ArtifactServiceClient,
+    };
+    use sha2::{Digest, Sha256};
+    use tonic::Request;
+
+    let cluster = Cluster::new();
+    let bytes = vec![0x2c; 1024 * 1024];
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+    let mut client = ArtifactServiceClient::connect(cluster.url.clone())
+        .await
+        .unwrap();
+    let prefix = 32 * 1024;
+    let first = ArtifactChunk {
+        artifact: Some(ArtifactDescriptor {
+            digest: digest.clone(),
+            size: bytes.len() as u64,
+            kind: ArtifactKind::Input as i32,
+        }),
+        data: bytes[..prefix].to_vec(),
+        ..Default::default()
+    };
+    let mut request = Request::new(tokio_stream::iter([first]));
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {OPERATOR}").parse().unwrap(),
+    );
+    assert_eq!(
+        client.upload(request).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    let partial = cluster.json(&["artifact", "status", &digest]);
+    assert_eq!(partial["committed_size"], prefix);
+    assert_eq!(partial["complete"], false);
+    let source = cluster.dir.join("source");
+    fs::write(&source, &bytes).unwrap();
+    cluster.exec(&["artifact", "put", source.to_str().unwrap()]);
+    thread::scope(|scope| {
+        for i in 0..3 {
+            let destination = cluster.dir.join(format!("download-{i}"));
+            let (cluster, digest, bytes) = (&cluster, &digest, &bytes);
+            scope.spawn(move || {
+                cluster.exec(&[
+                    "artifact",
+                    "get",
+                    digest,
+                    "--output",
+                    destination.to_str().unwrap(),
+                ]);
+                assert_eq!(&fs::read(destination).unwrap(), bytes);
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "release-mode artifact benchmark; run explicitly with --ignored --nocapture"]
+fn benchmark_repeated_shared_dataset_workload() {
+    let mut cluster = Cluster::new();
+    let compression = std::env::var("MESH_BENCH_COMPRESSION").unwrap_or_else(|_| "none".into());
+    cluster.worker_with_options("benchmark", &["--artifact-compression", &compression]);
+    cluster.wait_for_nodes(1);
+    let input = cluster.dir.join("benchmark-input.bin");
+    fs::write(&input, vec![0x6d; 64 * 1024 * 1024]).unwrap();
+    let uploaded = cluster.json(&["artifact", "put", input.to_str().unwrap()]);
+    let digest = uploaded["digest"].as_str().unwrap();
+    let mut completion_ms = Vec::new();
+    let mut network_bytes = Vec::new();
+    let mut uploaded_bytes = Vec::new();
+    let mut metadata = Vec::new();
+    let mut controller_rss_kib = 0u64;
+    let mut worker_rss_kib = 0u64;
+    for run in 0..5 {
+        let before = cluster.json(&["artifact", "inventory"]);
+        let specification = format!("{digest}=data/shared.bin");
+        let output = format!("checksum-{run}.txt");
+        let started = Instant::now();
+        let submitted = cluster.json(&[
+            "submit",
+            "--input",
+            &specification,
+            "--output",
+            &output,
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("cksum data/shared.bin > {output}"),
+        ]);
+        let id = submitted["id"].as_u64().unwrap().to_string();
+        let job = wait_until(|| {
+            controller_rss_kib = controller_rss_kib
+                .max(process_rss_kib(cluster.controller.as_ref().unwrap().0.id()));
+            worker_rss_kib = worker_rss_kib.max(process_rss_kib(cluster.workers[0].0.id()));
+            let job = cluster.json(&["inspect", &id]);
+            match job["state"].as_str() {
+                Some("succeeded") => Some(job),
+                Some("queued" | "running") => None,
+                _ => panic!("benchmark task failed: {job}"),
+            }
+        });
+        completion_ms.push(started.elapsed().as_millis() as u64);
+        let after = cluster.json(&["artifact", "inventory"]);
+        let delta = |field| {
+            after["metrics"][field]
+                .as_u64()
+                .unwrap()
+                .saturating_sub(before["metrics"][field].as_u64().unwrap())
+        };
+        network_bytes.push(delta("network_bytes_sent"));
+        uploaded_bytes.push(delta("network_bytes_received"));
+        metadata.push(
+            job["execution_metadata"]["digest"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let mut staging_ms = Vec::new();
+    let mut hits = 0;
+    let mut misses = 0;
+    for (index, digest) in metadata.iter().enumerate() {
+        let path = cluster.dir.join(format!("metadata-{index}.json"));
+        cluster.exec(&[
+            "artifact",
+            "get",
+            digest,
+            "--output",
+            path.to_str().unwrap(),
+        ]);
+        let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        staging_ms.push(value["staging_ms"].as_u64().unwrap());
+        hits += value["cache_hits"].as_u64().unwrap();
+        misses += value["cache_misses"].as_u64().unwrap();
+    }
+    let revision = command_text("git", &["rev-parse", "HEAD"]);
+    let rustc = command_text("rustc", &["--version"]);
+    println!(
+        "{}",
+        serde_json::json!({
+            "source_revision": revision.trim(),
+            "source_tree_sha256": source_tree_sha256(),
+            "rustc": rustc.trim(),
+            "host": command_text("uname", &["-smr"]).trim(),
+            "compression": compression,
+            "dataset_bytes": 64 * 1024 * 1024u64,
+            "runs": 5,
+            "network_bytes_sent_per_run": network_bytes,
+            "network_bytes_received_per_run": uploaded_bytes,
+            "cache_hits": hits,
+            "cache_misses": misses,
+            "cache_hit_rate": if hits + misses == 0 { 0.0 } else { hits as f64 / (hits + misses) as f64 },
+            "staging_ms_per_run": staging_ms,
+            "completion_ms_per_run": completion_ms,
+            "max_sampled_controller_rss_kib": controller_rss_kib,
+            "max_sampled_worker_rss_kib": worker_rss_kib,
+        })
+    );
+}
+
+fn source_tree_sha256() -> String {
+    use sha2::{Digest, Sha256};
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let paths = command_text(
+        "git",
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates",
+        ],
+    );
+    let mut paths: Vec<_> = paths.split_terminator('\0').collect();
+    paths.sort_unstable();
+    let mut tree = Sha256::new();
+    for path in paths {
+        let bytes = fs::read(workspace.join(path)).unwrap();
+        tree.update(path.as_bytes());
+        tree.update([0]);
+        tree.update(Sha256::digest(bytes));
+    }
+    hex::encode(tree.finalize())
+}
+
+fn process_rss_kib(pid: u32) -> u64 {
+    let output = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_default()
+}
+
+fn command_text(program: &str, args: &[&str]) -> String {
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new(program)
+        .current_dir(workspace)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
 fn lazily_submits_job_arrays_and_collects_retry_results() {
     let mut cluster = Cluster::new();
     cluster.worker("array");

@@ -22,6 +22,8 @@ CREATE TABLE jobs (
     submitted_at INTEGER NOT NULL,
     result BLOB,
     logs BLOB,
+    reservation BLOB,
+    artifact_results BLOB,
     reason TEXT NOT NULL DEFAULT '',
     CHECK ((os IS NULL) = (arch IS NULL)),
     CHECK (state NOT IN (2, 3) OR (worker_id IS NOT NULL AND attempt > 0)),
@@ -30,5 +32,5 @@ CREATE TABLE jobs (
 ) STRICT;
 
 CREATE INDEX jobs_ready ON jobs(id) WHERE state = 1;
-CREATE UNIQUE INDEX one_active_job_per_worker ON jobs(worker_id) WHERE state IN (2, 3);
-PRAGMA user_version = 1;
+CREATE INDEX jobs_active_worker ON jobs(worker_id) WHERE state IN (2, 3);
+PRAGMA user_version = 3;

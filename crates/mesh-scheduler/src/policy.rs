@@ -4,7 +4,13 @@ use serde::{Deserialize, Serialize};
 
 pub type DependencyMap = BTreeMap<u64, Vec<u64>>;
 pub type ExecutionHistory = BTreeMap<(String, String), Statistics>;
-pub type DataLocality = BTreeMap<(u64, String), u64>;
+pub type DataLocality = BTreeMap<(u64, String), Locality>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Locality {
+    pub cached_bytes: u64,
+    pub cached_artifacts: u32,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResourceVector {
@@ -50,6 +56,7 @@ pub struct PendingTask {
     pub backend: String,
     pub required_labels: BTreeSet<String>,
     pub input_bytes: u64,
+    pub input_artifacts: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -73,6 +80,10 @@ pub struct Worker {
     /// Successful attempts per million. Zero makes the worker ineligible.
     pub reliability_ppm: u32,
     pub network_bytes_per_second: u64,
+    /// Measured controller round-trip latency used once per non-local artifact.
+    pub network_latency_ms: u64,
+    /// Bytes already queued or in flight ahead of a newly staged transfer.
+    pub active_transfer_bytes: u64,
     pub weight: u32,
     pub running: Vec<RunningTask>,
 }
@@ -414,12 +425,37 @@ fn transfer_ms(task: &PendingTask, worker: &Worker, locality: &DataLocality) -> 
     let local = locality
         .get(&(task.id, worker.id.clone()))
         .copied()
-        .unwrap_or(0)
-        .min(task.input_bytes);
-    task.input_bytes
-        .saturating_sub(local)
+        .unwrap_or_default();
+    let missing_bytes = task
+        .input_bytes
+        .saturating_sub(local.cached_bytes.min(task.input_bytes));
+    let missing_artifacts = task
+        .input_artifacts
+        .saturating_sub(local.cached_artifacts.min(task.input_artifacts));
+    estimate_transfer_ms(
+        missing_bytes,
+        missing_artifacts,
+        worker.network_bytes_per_second,
+        worker.network_latency_ms,
+        worker.active_transfer_bytes,
+    )
+}
+
+pub fn estimate_transfer_ms(
+    missing_bytes: u64,
+    missing_artifacts: u32,
+    bandwidth: u64,
+    latency_ms: u64,
+    active_bytes: u64,
+) -> u64 {
+    if missing_bytes == 0 && missing_artifacts == 0 {
+        return 0;
+    }
+    missing_bytes
+        .saturating_add(active_bytes)
         .saturating_mul(1000)
-        .div_ceil(worker.network_bytes_per_second.max(1))
+        .div_ceil(bandwidth.max(1))
+        .saturating_add(latency_ms.saturating_mul(u64::from(missing_artifacts)))
 }
 
 fn backfill_safe(
@@ -430,7 +466,8 @@ fn backfill_safe(
 ) -> bool {
     let finish = input
         .now_ms
-        .saturating_add(predicted_duration(task, worker, input.history));
+        .saturating_add(predicted_duration(task, worker, input.history))
+        .saturating_add(transfer_ms(task, worker, input.locality));
     input
         .pending
         .iter()
@@ -497,6 +534,7 @@ mod tests {
             backend: "native".into(),
             required_labels: BTreeSet::new(),
             input_bytes: 0,
+            input_artifacts: 0,
         }
     }
 
@@ -520,6 +558,8 @@ mod tests {
             performance_milli: 1000,
             reliability_ppm: 1_000_000,
             network_bytes_per_second: 1_000_000,
+            network_latency_ms: 1,
+            active_transfer_bytes: 0,
             weight: 1,
             running: Vec::new(),
         }
@@ -697,6 +737,44 @@ mod tests {
             policy: &policy,
         });
         assert_eq!(historical[0].worker_id, "slow");
+    }
+
+    #[test]
+    fn cached_inputs_can_outweigh_faster_compute() {
+        let mut data_task = task(1);
+        data_task.estimated_duration_ms = 1_000;
+        data_task.input_bytes = 1_000_000_000;
+        data_task.input_artifacts = 2;
+        let mut cached = worker("cached-slow", 1);
+        cached.performance_milli = 500;
+        cached.network_bytes_per_second = 10_000_000;
+        let mut remote = worker("remote-fast", 1);
+        remote.performance_milli = 2_000;
+        remote.network_bytes_per_second = 10_000_000;
+        let locality = BTreeMap::from([(
+            (data_task.id, cached.id.clone()),
+            Locality {
+                cached_bytes: data_task.input_bytes,
+                cached_artifacts: data_task.input_artifacts,
+            },
+        )]);
+        let policy = UserPolicy {
+            algorithm: Algorithm::EarliestCompletion,
+            ..UserPolicy::default()
+        };
+        let decisions = Algorithm::EarliestCompletion.schedule(&SchedulerInput {
+            now_ms: 0,
+            pending: &[data_task],
+            dependencies: &BTreeMap::new(),
+            completed: &BTreeSet::new(),
+            workers: &[cached, remote],
+            history: &BTreeMap::new(),
+            locality: &locality,
+            worker_statistics: &BTreeMap::new(),
+            policy: &policy,
+        });
+        assert_eq!(decisions[0].worker_id, "cached-slow");
+        assert!(decisions[0].explanation.contains("transfer=0ms"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ Placement now needs to compare heterogeneous workers using compatibility, availa
 
 Put normalized scheduling inputs and deterministic policies in the SDK-independent `mesh-scheduler` crate. A policy receives pending tasks, dependency completion, worker capabilities and availability, execution history, data locality, worker statistics, and user policy parameters. It returns explicit task-to-worker decisions with predicted times and explanations. Stable task and worker identifiers break ties.
 
-The controller remains the authority for assignments and does not migrate running processes. Its current production acquisition path remains FIFO until a later protocol migration persists the chosen policy and explanations. The scheduler simulator is the first caller of every policy and provides a safe comparison entry point. Job arrays use the existing submission and lease protocol through a bounded lazy producer.
+The controller remains the authority for assignments and does not migrate running processes. The initial production acquisition path used FIFO. [ADR 0006](0006-content-addressed-artifacts.md) adds locality-aware worker selection for tasks with declared inputs. The scheduler simulator provides a comparison entry point for the scheduling policies. Job arrays use the existing submission and lease protocol through a bounded lazy producer.
 
 ## Alternatives
 

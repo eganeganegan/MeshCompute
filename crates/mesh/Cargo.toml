@@ -12,13 +12,15 @@ getrandom = "0.3"
 hex = "0.4"
 libc.workspace = true
 mesh-hardware.workspace = true
+mesh-artifact = { path = "../mesh-artifact", version = "0.1.0" }
 mesh-protocol = { path = "../mesh-protocol", version = "0.1.0" }
 mesh-scheduler = { path = "../mesh-scheduler", version = "0.1.0" }
 prost.workspace = true
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde_json.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
 subtle = "2.6"
+tempfile = "3"
 tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic.workspace = true

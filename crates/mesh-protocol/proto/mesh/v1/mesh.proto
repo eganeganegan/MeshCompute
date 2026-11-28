@@ -21,8 +21,20 @@ service OperatorService {
   rpc ListWorkers(ListWorkersRequest) returns (WorkerList);
 }
 
+// Large artifact bytes use a separate streaming service so they never pass
+// through controller database transactions or control-plane message limits.
+service ArtifactService {
+  rpc Status(ArtifactRequest) returns (ArtifactStatus);
+  rpc Upload(stream ArtifactChunk) returns (ArtifactDescriptor);
+  rpc Download(ArtifactReadRequest) returns (stream ArtifactChunk);
+  rpc Inventory(Ack) returns (ArtifactCacheInventory);
+}
+
 message Ack {}
-message ControllerFeatures { uint32 resource_protocol = 1; }
+message ControllerFeatures {
+  uint32 resource_protocol = 1;
+  uint32 artifact_protocol = 2;
+}
 message WorkerCredentials {
   // The controller derives the worker ID from the persistent 32-byte secret.
   bytes key = 1;
@@ -38,6 +50,7 @@ message Capabilities {
   // Additive, versioned inventory produced by mesh-hardware.
   bytes inventory_json = 6;
   bytes calibration_json = 7;
+  ArtifactCacheInventory cache = 8;
 }
 message ResourceCapacity {
   uint32 cpu_slots = 1;
@@ -86,7 +99,10 @@ message RegisterRequest {
   string name = 2;
   Capabilities capabilities = 3;
 }
-message HeartbeatRequest { WorkerCredentials credentials = 1; }
+message HeartbeatRequest {
+  WorkerCredentials credentials = 1;
+  ArtifactCacheInventory cache = 2;
+}
 message AcquireRequest {
   WorkerCredentials credentials = 1;
   repeated Attempt known = 2;
@@ -112,6 +128,10 @@ message Task {
   Platform platform = 2;
   uint32 max_attempts = 3;
   ResourceRequest resources = 4;
+  repeated ArtifactInput inputs = 5;
+  repeated ArtifactOutput outputs = 6;
+  // Controller-derived unique objects, including directory members, for placement.
+  repeated ArtifactDescriptor staging_objects = 7;
 }
 message SubmitRequest {
   Task task = 1;
@@ -127,6 +147,8 @@ message AssignedTask {
   repeated string argv = 3;
   bool cancel_requested = 4;
   Reservation reservation = 5;
+  repeated ArtifactInput inputs = 6;
+  repeated ArtifactOutput outputs = 7;
 }
 enum JobState {
   JOB_STATE_UNSPECIFIED = 0;
@@ -156,6 +178,9 @@ message ReportRequest {
   uint32 attempt = 3;
   ResultSummary result = 4;
   JobLogs logs = 5;
+  repeated CollectedArtifact outputs = 6;
+  ArtifactDescriptor execution_metadata = 7;
+  ArtifactDescriptor result_manifest = 8;
 }
 message Job {
   uint64 id = 1;
@@ -167,6 +192,9 @@ message Job {
   uint64 submitted_at_ms = 7;
   string reason = 8;
   Reservation reservation = 9;
+  repeated CollectedArtifact outputs = 10;
+  ArtifactDescriptor execution_metadata = 11;
+  ArtifactDescriptor result_manifest = 12;
 }
 message JobRequest { uint64 job_id = 1; }
 message ListJobsRequest {
@@ -186,6 +214,80 @@ message Worker {
   uint64 last_seen_at_ms = 5;
 }
 message WorkerList { repeated Worker workers = 1; }
+
+enum ArtifactKind {
+  ARTIFACT_KIND_UNSPECIFIED = 0;
+  ARTIFACT_KIND_INPUT = 1;
+  ARTIFACT_KIND_OUTPUT = 2;
+  ARTIFACT_KIND_DIRECTORY_MANIFEST = 3;
+  ARTIFACT_KIND_EXECUTABLE = 4;
+  ARTIFACT_KIND_WORKFLOW_METADATA = 5;
+  ARTIFACT_KIND_CHECKPOINT = 6;
+  ARTIFACT_KIND_TASK_RESULT_MANIFEST = 7;
+}
+enum ArtifactCompression {
+  ARTIFACT_COMPRESSION_NONE = 0;
+  ARTIFACT_COMPRESSION_RLE = 1;
+}
+message ArtifactDescriptor {
+  string digest = 1;
+  uint64 size = 2;
+  ArtifactKind kind = 3;
+}
+message ArtifactInput {
+  ArtifactDescriptor artifact = 1;
+  string path = 2;
+  bool executable = 3;
+}
+message ArtifactOutput {
+  string path = 1;
+  ArtifactKind kind = 2;
+}
+message CollectedArtifact {
+  string path = 1;
+  ArtifactDescriptor artifact = 2;
+}
+message ArtifactResults {
+  repeated CollectedArtifact outputs = 1;
+  ArtifactDescriptor execution_metadata = 2;
+  ArtifactDescriptor result_manifest = 3;
+}
+message ArtifactRequest { string digest = 1; }
+message ArtifactStatus {
+  ArtifactDescriptor artifact = 1;
+  uint64 committed_size = 2;
+  bool complete = 3;
+}
+message ArtifactReadRequest {
+  string digest = 1;
+  uint64 offset = 2;
+  uint32 chunk_size = 3;
+  ArtifactCompression compression = 4;
+}
+message ArtifactChunk {
+  ArtifactDescriptor artifact = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  ArtifactCompression compression = 4;
+}
+message ArtifactCacheInventory {
+  optional uint64 capacity_bytes = 1;
+  uint64 used_bytes = 2;
+  uint64 pinned_bytes = 3;
+  repeated ArtifactDescriptor artifacts = 4;
+  uint64 bytes_read = 5;
+  uint64 bytes_written = 6;
+  uint64 cache_hits = 7;
+  uint64 cache_misses = 8;
+  uint64 evictions = 9;
+  uint64 integrity_failures = 10;
+  uint32 active_transfers = 11;
+  uint64 network_bytes_sent = 12;
+  uint64 network_bytes_received = 13;
+  uint64 active_transfer_bytes = 14;
+  optional uint64 bandwidth_bytes_per_second = 15;
+  optional uint64 latency_ms = 16;
+}
 // Encoded in the gRPC status details for Mesh-generated failures.
 message ControllerError {
   int32 grpc_code = 1;

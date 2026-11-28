@@ -6,8 +6,8 @@ mod simulator;
 
 pub use array::{ArrayItem, ArrayProgress, LazyTaskArray};
 pub use policy::{
-    Algorithm, DataLocality, DependencyMap, ExecutionHistory, PendingTask, PlacementDecision,
-    ResourceVector, RunningTask, SchedulerInput, SchedulingPolicy, Statistics, UserPolicy, Worker,
-    WorkerStatistics,
+    Algorithm, DataLocality, DependencyMap, ExecutionHistory, Locality, PendingTask,
+    PlacementDecision, ResourceVector, RunningTask, SchedulerInput, SchedulingPolicy, Statistics,
+    UserPolicy, Worker, WorkerStatistics, estimate_transfer_ms,
 };
 pub use simulator::{SimulationConfig, SimulationMetrics, SimulationReport, Workload, simulate};

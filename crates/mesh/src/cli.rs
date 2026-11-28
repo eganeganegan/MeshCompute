@@ -7,26 +7,30 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use mesh_artifact::{ArtifactKind as StoredKind, Compression as StoredCompression, Digest};
 use mesh_protocol::v1::{operator_service_client::OperatorServiceClient, *};
 use mesh_scheduler::{Algorithm, ArrayItem, LazyTaskArray, SimulationConfig, Workload, simulate};
 use serde_json::{Value, json};
 use tonic::Code;
 
+use crate::artifact_transfer;
 use crate::{Token, authenticated, channel, controller, random, resources, rpc, worker};
 
 const DEFAULT_CONTROLLER: &str = "http://127.0.0.1:50051";
 const HELP: &str = "Usage:
-  mesh controller start [--listen IP:PORT] [--db PATH] [--lease-secs SECONDS]
+  mesh controller start [--listen IP:PORT] [--db PATH] [--artifact-store PATH] [--lease-secs SECONDS]
       [--tls-cert PEM --tls-key PEM]
   mesh worker start [--controller URL] [--ca PEM] [--name NAME] [--identity PATH]
       [--cpu-slots N] [--memory-limit SIZE] [--max-concurrency N]
       [--gpu-devices LIST] [--gpu-memory-limit SIZE]
       [--labels LIST] [--exclusive LIST] [--probe-executables LIST]
       [--benchmark | --no-benchmark] [--cgroup-root PATH]
+      [--cache-dir PATH] [--cache-capacity SIZE] [--artifact-compression none|rle]
   mesh nodes [--after WORKER_ID] [--limit COUNT]
   mesh submit [--os OS] [--arch ARCH] [--any-platform] [--attempts COUNT]
       [--cpus N] [--mem SIZE] [--gpu N] [--gpu-mem SIZE] [--backend NAME]
       [--requires LIST] [--labels LIST] [--exclusive LIST] [--request-id HEX]
+      [--input DIGEST=PATH,...] [--output PATH,...]
       -- COMMAND [ARG ...]
   mesh submit --array INPUT... [--array-concurrency N] [--array-queue N]
       [task options] -- COMMAND ['{input}' ...]
@@ -34,6 +38,10 @@ const HELP: &str = "Usage:
   mesh inspect JOB_ID
   mesh logs JOB_ID
   mesh cancel JOB_ID
+  mesh artifact put PATH [--kind KIND] [--compression none|rle]
+  mesh artifact get DIGEST --output PATH [--compression none|rle]
+  mesh artifact status DIGEST
+  mesh artifact inventory
   mesh scheduler simulate [--policy NAME] [--seed N] [--workload-seed N] [--tasks N]
   mesh scheduler compare [--seed N] [--workload-seed N] [--tasks N]
 
@@ -67,6 +75,9 @@ pub async fn run() -> Result<()> {
                 .take("--db")
                 .unwrap_or_else(|| "mesh.db".into())
                 .into();
+            let artifact_store = options
+                .path("--artifact-store")
+                .unwrap_or_else(|| PathBuf::from("mesh-artifacts"));
             let lease_secs = options.number("--lease-secs", 8u32)?;
             ensure!(
                 (4..=300).contains(&lease_secs),
@@ -81,6 +92,7 @@ pub async fn run() -> Result<()> {
             controller::start(controller::Options {
                 address,
                 database,
+                artifact_store,
                 tls,
                 lease_secs,
             })
@@ -94,6 +106,8 @@ pub async fn run() -> Result<()> {
             let mut options = Options::parse(args, false)?;
             let (address, ca) = connection(&mut options);
             let name = options.take("--name").unwrap_or_default();
+            let default_cache =
+                PathBuf::from(".mesh-cache").join(crate::worker_id(name.as_bytes()));
             let identity = options.path("--identity");
             let benchmark = options.take("--benchmark").is_some();
             let no_benchmark = options.take("--no-benchmark").is_some();
@@ -124,11 +138,22 @@ pub async fn run() -> Result<()> {
                 exclusive: options.list("--exclusive")?,
                 executables: options.list("--probe-executables")?,
                 cgroup_root: options.path("--cgroup-root"),
+                cache_dir: options.path("--cache-dir").unwrap_or(default_cache),
+                cache_capacity: options
+                    .bytes("--cache-capacity")?
+                    .unwrap_or(20 * 1024 * 1024 * 1024),
+                artifact_compression: parse_compression(
+                    options
+                        .take("--artifact-compression")
+                        .as_deref()
+                        .unwrap_or("none"),
+                )?,
             };
             options.done()?;
             worker::start(worker_options).await
         }
         Some("scheduler") => scheduler(args),
+        Some("artifact") => artifact_command(args).await,
         Some("--version" | "-V") => {
             ensure!(args.next().is_none(), "--version takes no arguments");
             println!("mesh {}", env!("CARGO_PKG_VERSION"));
@@ -143,6 +168,139 @@ pub async fn run() -> Result<()> {
         }
         Some(command) => bail!("unknown command {command:?}. See mesh --help"),
     }
+}
+
+async fn artifact_command(mut args: std::vec::IntoIter<String>) -> Result<()> {
+    use mesh_protocol::v1::artifact_service_client::ArtifactServiceClient;
+
+    let command = args
+        .next()
+        .context("expected artifact put, get, status, or inventory")?;
+    ensure!(
+        matches!(command.as_str(), "put" | "get" | "status" | "inventory"),
+        "unknown artifact command"
+    );
+    let subject = if command == "inventory" {
+        None
+    } else {
+        Some(
+            args.next()
+                .context("artifact command requires a path or digest")?,
+        )
+    };
+    let mut options = Options::parse(args, false)?;
+    let (address, ca) = connection(&mut options);
+    let compression =
+        parse_compression(options.take("--compression").as_deref().unwrap_or("none"))?;
+    let token = Token::from_env("MESH_OPERATOR_TOKEN")?;
+    let mut client = ArtifactServiceClient::new(channel(&address, ca.as_deref())?)
+        .max_decoding_message_size(1024 * 1024)
+        .max_encoding_message_size(1024 * 1024);
+    let value = match command.as_str() {
+        "put" => {
+            let kind = parse_artifact_kind(options.take("--kind").as_deref().unwrap_or("input"))?;
+            options.done()?;
+            let path = Path::new(subject.as_deref().expect("put subject"));
+            let descriptor = if path.is_dir() {
+                ensure!(
+                    kind == StoredKind::Input || kind == StoredKind::DirectoryManifest,
+                    "directory uploads use directory-manifest kind"
+                );
+                artifact_transfer::upload_directory(&mut client, &token, path, compression).await?
+            } else {
+                artifact_transfer::upload_file(&mut client, &token, path, kind, compression).await?
+            };
+            artifact_json(&descriptor)
+        }
+        "get" => {
+            let destination = options
+                .path("--output")
+                .context("artifact get requires --output PATH")?;
+            options.done()?;
+            let digest: Digest = subject
+                .as_deref()
+                .expect("get subject")
+                .parse()
+                .map_err(anyhow::Error::msg)?;
+            let descriptor = artifact_transfer::download_file(
+                &mut client,
+                &token,
+                digest,
+                &destination,
+                compression,
+            )
+            .await?;
+            artifact_json(&artifact_transfer::to_wire_descriptor(&descriptor))
+        }
+        "status" => {
+            options.done()?;
+            let status = rpc(client.status(authenticated(
+                &token,
+                ArtifactRequest {
+                    digest: subject.expect("status subject"),
+                },
+            )))
+            .await?;
+            json!({
+                "complete": status.complete,
+                "committed_size": status.committed_size,
+                "artifact": status.artifact.as_ref().map(artifact_json),
+            })
+        }
+        "inventory" => {
+            options.done()?;
+            let inventory = rpc(client.inventory(authenticated(&token, Ack {}))).await?;
+            json!({
+                "capacity_bytes": inventory.capacity_bytes,
+                "used_bytes": inventory.used_bytes,
+                "pinned_bytes": inventory.pinned_bytes,
+                "artifacts": inventory.artifacts.iter().map(artifact_json).collect::<Vec<_>>(),
+                "metrics": {
+                    "bytes_read": inventory.bytes_read, "bytes_written": inventory.bytes_written,
+                    "cache_hits": inventory.cache_hits, "cache_misses": inventory.cache_misses,
+                    "evictions": inventory.evictions, "integrity_failures": inventory.integrity_failures,
+                    "network_bytes_sent": inventory.network_bytes_sent,
+                    "network_bytes_received": inventory.network_bytes_received,
+                },
+            })
+        }
+        _ => unreachable!(),
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &value)?;
+    stdout.write_all(b"\n")?;
+    Ok(())
+}
+
+fn parse_compression(value: &str) -> Result<StoredCompression> {
+    match value {
+        "none" => Ok(StoredCompression::None),
+        "rle" => Ok(StoredCompression::Rle),
+        _ => bail!("compression must be none or rle"),
+    }
+}
+
+fn parse_artifact_kind(value: &str) -> Result<StoredKind> {
+    match value {
+        "input" => Ok(StoredKind::Input),
+        "output" => Ok(StoredKind::Output),
+        "directory-manifest" => Ok(StoredKind::DirectoryManifest),
+        "executable" => Ok(StoredKind::Executable),
+        "workflow-metadata" => Ok(StoredKind::WorkflowMetadata),
+        "checkpoint" => Ok(StoredKind::Checkpoint),
+        "task-result-manifest" => Ok(StoredKind::TaskResultManifest),
+        _ => bail!("unknown artifact kind {value:?}"),
+    }
+}
+
+fn artifact_json(descriptor: &ArtifactDescriptor) -> Value {
+    let kind = ArtifactKind::try_from(descriptor.kind)
+        .unwrap_or_default()
+        .as_str_name()
+        .trim_start_matches("ARTIFACT_KIND_")
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    json!({ "digest": descriptor.digest, "size": descriptor.size, "kind": kind })
 }
 
 fn scheduler(mut args: std::vec::IntoIter<String>) -> Result<()> {
@@ -263,6 +421,8 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
                 })
             };
             let resources = resource_request(&mut options)?;
+            let input_specs = options.take("--input");
+            let output_specs = options.take("--output");
             let explicit_request_id = options.take("--request-id");
             ensure!(
                 array_patterns.is_none() || explicit_request_id.is_none(),
@@ -276,6 +436,53 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
                 }
                 None => random::<16>()?.to_vec(),
             };
+            let mut inputs = Vec::new();
+            if let Some(specifications) = input_specs {
+                use mesh_protocol::v1::artifact_service_client::ArtifactServiceClient;
+                let mut artifacts = ArtifactServiceClient::new(channel(&address, ca.as_deref())?)
+                    .max_decoding_message_size(1024 * 1024);
+                for specification in specifications.split(',') {
+                    let (digest, path) = specification
+                        .split_once('=')
+                        .context("--input entries must use DIGEST=PATH")?;
+                    ensure!(!path.is_empty(), "--input target path must not be empty");
+                    let status = rpc(artifacts.status(authenticated(
+                        &token,
+                        ArtifactRequest {
+                            digest: digest.to_owned(),
+                        },
+                    )))
+                    .await?;
+                    ensure!(
+                        status.complete,
+                        "input artifact {digest} is incomplete or missing"
+                    );
+                    let artifact = status
+                        .artifact
+                        .context("input artifact descriptor is missing")?;
+                    let executable = artifact.kind == ArtifactKind::Executable as i32;
+                    inputs.push(ArtifactInput {
+                        artifact: Some(artifact),
+                        path: path.to_owned(),
+                        executable,
+                    });
+                }
+            }
+            let outputs = output_specs
+                .map(|specifications| {
+                    specifications
+                        .split(',')
+                        .map(|path| {
+                            ensure!(!path.is_empty(), "--output path must not be empty");
+                            Ok(ArtifactOutput {
+                                path: path.to_owned(),
+                                kind: ArtifactKind::Output as i32,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
             let task = Task {
                 argv: options
                     .argv
@@ -284,9 +491,26 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
                 platform,
                 max_attempts: options.number("--attempts", 1)?,
                 resources,
+                inputs,
+                outputs,
+                staging_objects: Vec::new(),
             };
             options.done()?;
             ensure!(!task.argv.is_empty(), "missing command after --");
+            let uses_artifacts = !task.inputs.is_empty() || !task.outputs.is_empty();
+            if task.resources.is_some() || uses_artifacts {
+                let features = rpc(client.features(authenticated(&token, Ack {})))
+                    .await
+                    .context("checking controller features")?;
+                ensure!(
+                    task.resources.is_none() || features.resource_protocol >= 1,
+                    "controller does not support resource reservations"
+                );
+                ensure!(
+                    !uses_artifacts || features.artifact_protocol >= 1,
+                    "controller does not support artifact staging"
+                );
+            }
             if let Some(patterns) = array_patterns {
                 ensure!(
                     task.argv.iter().any(|arg| arg.contains("{input}")),
@@ -303,15 +527,6 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
                     array_concurrency,
                 )
                 .await;
-            }
-            if task.resources.is_some() {
-                let features = rpc(client.features(authenticated(&token, Ack {})))
-                    .await
-                    .context("checking controller resource protocol")?;
-                ensure!(
-                    features.resource_protocol >= 1,
-                    "controller does not support resource reservations"
-                );
             }
             let request = SubmitRequest {
                 task: Some(task),
@@ -376,13 +591,6 @@ async fn submit_array(
     queue_bound: usize,
     concurrency: usize,
 ) -> Result<()> {
-    if template.resources.is_some() {
-        let features = rpc(client.features(authenticated(token, Ack {}))).await?;
-        ensure!(
-            features.resource_protocol >= 1,
-            "controller does not support resource reservations"
-        );
-    }
     let attempts = template.max_attempts;
     ensure!(
         (1..=5).contains(&attempts),
@@ -568,11 +776,26 @@ fn job_json(job: Job) -> Value {
                 "gpu_memory_bytes": r.gpu_memory_bytes, "backend": r.backend,
                 "requires": r.requires, "labels": r.labels, "exclusive": r.exclusive,
             })),
+            "inputs": task.inputs.iter().map(|input| json!({
+                "path": input.path, "executable": input.executable,
+                "artifact": input.artifact.as_ref().map(artifact_json),
+            })).collect::<Vec<_>>(),
+            "outputs": task.outputs.iter().map(|output| json!({
+                "path": output.path,
+                "kind": ArtifactKind::try_from(output.kind).unwrap_or_default().as_str_name()
+                    .trim_start_matches("ARTIFACT_KIND_").to_ascii_lowercase().replace('_', "-"),
+            })).collect::<Vec<_>>(),
         })),
         "result": job.result.map(|result| json!({
             "exit_code": result.exit_code, "signal": result.signal,
             "duration_ms": result.duration_ms, "error": result.error,
         })),
+        "outputs": job.outputs.iter().map(|output| json!({
+            "path": output.path,
+            "artifact": output.artifact.as_ref().map(artifact_json),
+        })).collect::<Vec<_>>(),
+        "execution_metadata": job.execution_metadata.as_ref().map(artifact_json),
+        "result_manifest": job.result_manifest.as_ref().map(artifact_json),
     })
 }
 
@@ -585,6 +808,20 @@ fn worker_json(worker: Worker) -> Value {
             "system_memory_bytes": caps.system_memory_bytes,
             "hardware": serde_json::from_slice::<Value>(&caps.inventory_json).ok(),
             "calibration": serde_json::from_slice::<Value>(&caps.calibration_json).ok(),
+            "cache": caps.cache.map(|cache| json!({
+                "capacity_bytes": cache.capacity_bytes, "used_bytes": cache.used_bytes,
+                "pinned_bytes": cache.pinned_bytes,
+                "artifacts": cache.artifacts.iter().map(artifact_json).collect::<Vec<_>>(),
+                "bytes_read": cache.bytes_read, "bytes_written": cache.bytes_written,
+                "cache_hits": cache.cache_hits, "cache_misses": cache.cache_misses,
+                "evictions": cache.evictions, "integrity_failures": cache.integrity_failures,
+                "active_transfers": cache.active_transfers,
+                "active_transfer_bytes": cache.active_transfer_bytes,
+                "bandwidth_bytes_per_second": cache.bandwidth_bytes_per_second,
+                "latency_ms": cache.latency_ms,
+                "network_bytes_sent": cache.network_bytes_sent,
+                "network_bytes_received": cache.network_bytes_received,
+            })),
             "capacity": caps.capacity.map(|c| json!({
                 "cpu_slots": c.cpu_slots, "memory_bytes": c.memory_bytes,
                 "max_concurrency": c.max_concurrency, "gpu_devices": c.gpus.iter().map(gpu_json).collect::<Vec<_>>(),
