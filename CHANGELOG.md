@@ -4,6 +4,8 @@
 
 ### Added
 
+- A versioned general-purpose YAML DAG engine with scatter/gather, parameter sweeps, conditions, retries, checkpoints, durable recovery, provenance, explicit result caching, CLI inspection and visualization, five runnable workflow examples, and a scheduling scalability benchmark.
+
 - Content-addressed SHA-256 artifacts covering files, directory manifests, executables, workflow metadata, checkpoints, and task-result manifests, with chunked streaming, resumable partials, integrity verification, atomic publication, deduplication, and configurable raw or RLE transfer encoding.
 - Bounded worker-local LRU caches with pinning, garbage collection, concurrent access, inventory and transfer metrics, safe isolated task staging, declared output collection, and persisted artifact results.
 - Data-locality prediction incorporating cached bytes and artifact counts, measured bandwidth and latency, and existing transfer pressure, including placement where a slower cached worker wins.

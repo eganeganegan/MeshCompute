@@ -8,6 +8,7 @@
 | `mesh-artifact` | Streaming SHA-256 artifact stores, bounded caches, manifests, and safe task staging. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
 | `mesh-scheduler` | Deterministic heterogeneous scheduling policies, lazy job arrays, and a discrete-event simulator. |
+| `mesh-workflow` | Versioned DAG specifications, expansion, durable native execution, provenance, recovery, and opt-in caching. |
 | `mesh-hardware` | Probe platform, CPU, memory, accelerators, executables, network, power, and thermal state. Run local calibration. |
 | `mesh-worker` | Expose local discovery as a versioned JSON record through `mesh-worker inspect`. |
 
@@ -36,7 +37,7 @@ flowchart TD
 ### Data, reproducibility, and security
 
 - Identify immutable inputs and outputs by content digest. Verify them at transfer boundaries and publish output references with the accepted attempt. Use bounded local caches with benefit measured against transfer and recompute cost.
-- The artifact and cache portion is implemented; portable Wasm execution and workflow provenance remain planned.
+- The artifact, cache, and local durable workflow portions are implemented; portable Wasm execution and distributed controller workflow orchestration remain planned.
 - Workflow definitions should capture dependency edges, input digests, backend constraints, seed and parameters where applicable, and environment provenance. Track the selected backend and toolchain for each attempt. Numerical agreement across backends requires explicit tolerances and validation.
 - Expand current worker and operator authentication with managed enrollment and credential rotation. Keep future artifact access within explicit trust boundaries. Define execution isolation requirements for each new backend.
 - Keep PyO3, C ABI, and Axum interfaces downstream of a stable client API. Build the TypeScript monitoring interface once identifiers, state transitions, and telemetry semantics are stable.

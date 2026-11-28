@@ -1,0 +1,21 @@
+[package]
+name = "mesh-workflow"
+description = "Versioned DAG workflows, durable execution state, provenance, and result caching"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml = "0.9"
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

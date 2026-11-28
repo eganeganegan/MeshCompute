@@ -1,0 +1,38 @@
+version: "1"
+name: image-batch-processing
+inputs:
+  workloads:
+    path: workloads.py
+  images:
+    path: data/images
+tasks:
+  transform:
+    command: [python3, "${input.workloads.py}", image, --images, "${input.images}", --name, "${param.image}", --operation, "${param.operation}", --output, "${output.image}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+      images: workflow:images
+    outputs:
+      image: transformed.pgm
+    scatter:
+      parameter: image
+      values: [gradient.pgm, checker.pgm]
+    sweep:
+      operation: [invert, threshold]
+    cache:
+      enabled: true
+      deterministic: true
+  manifest:
+    command: [python3, "${input.workloads.py}", manifest, --images, transformed, --output, "${output.manifest}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+    outputs:
+      manifest: manifest.json
+    gather:
+      task: transform
+      output: image
+      into: transformed
+    cache:
+      enabled: true
+      deterministic: true

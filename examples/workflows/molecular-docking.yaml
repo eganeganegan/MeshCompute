@@ -1,0 +1,45 @@
+version: "1"
+name: molecular-docking-and-ranking
+inputs:
+  workloads:
+    path: workloads.py
+  ligands:
+    path: data/ligands.json
+tasks:
+  dock:
+    command: [python3, "${input.workloads.py}", dock, --ligands, "${input.ligands.json}", --ligand, "${param.ligand}", --output, "${output.score}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+      ligands.json: workflow:ligands
+    outputs:
+      score: score.json
+    scatter:
+      parameter: ligand
+      values: [ligand-a, ligand-b, ligand-c]
+    resources:
+      cpus: 1
+      memory_bytes: 67108864
+    backend:
+      allowed: [native]
+    retry:
+      max_attempts: 2
+      initial_backoff_ms: 50
+      max_backoff_ms: 100
+    cache:
+      enabled: true
+      deterministic: true
+  rank:
+    command: [python3, "${input.workloads.py}", rank, --scores, scores, --output, "${output.ranking}"]
+    executable_version: python3-stdlib-v1
+    inputs:
+      workloads.py: workflow:workloads
+    outputs:
+      ranking: ranking.json
+    gather:
+      task: dock
+      output: score
+      into: scores
+    cache:
+      enabled: true
+      deterministic: true
