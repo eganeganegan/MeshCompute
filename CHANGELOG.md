@@ -4,6 +4,10 @@
 
 ### Added
 
+- Hardware inventory for Apple Silicon and Linux, including GPU backend and memory discovery, CPU topology, software, interfaces, power, and thermal telemetry.
+- Persisted CPU, memory, GPU, and exclusive-resource reservations, with configurable worker concurrency, placement labels, and optional Linux cgroup v2 enforcement.
+- Opt-in worker calibration for integer, floating-point, memory copy, storage write, and controller-path network throughput.
+
 - A Tokio and Tonic controller with SQLite job, result, and worker persistence.
 - A worker daemon with lease renewal, native subprocess execution, bounded logs, cancellation, and reconnect handling.
 - The unified `mesh` CLI, a versioned Protobuf API, role credentials, and TLS configuration for remote clusters.

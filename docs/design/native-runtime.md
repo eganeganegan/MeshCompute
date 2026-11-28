@@ -1,6 +1,6 @@
 # Native runtime
 
-The `mesh` executable includes a controller, a one-slot worker daemon, and operator commands. See [README.md](../../README.md) for the local cluster example.
+The `mesh` executable includes a controller, a worker daemon, and operator commands. See [README.md](../../README.md) for the local cluster example.
 
 ## Network setup
 
@@ -18,7 +18,7 @@ An identity file keeps the same worker ID across daemon restarts. The worker cre
 
 ## Submission and results
 
-A command is an argument vector. For example, `mesh submit -- /bin/echo hello` invokes `/bin/echo` directly. To use shell syntax, name a shell explicitly. The worker resolves relative paths from its working directory and passes inherited `PATH`, `HOME`, `TMPDIR`, `LANG`, and `LC_ALL` if set. Standard input is closed. Workloads must already be installed on the worker. By default a job targets the operator's OS and CPU architecture. Use `--os` and `--arch` together to select another platform or `--any-platform` for a command available across worker platforms.
+A command is an argument vector. For example, `mesh submit -- /bin/echo hello` invokes `/bin/echo` directly. To use shell syntax, name a shell explicitly. The worker resolves relative paths from its working directory and passes inherited `PATH`, `HOME`, `TMPDIR`, `LANG`, and `LC_ALL` if set. Standard input is closed. Workloads must already be installed on the worker. By default a job targets the operator's OS and CPU architecture. Use `--os` or `--arch` to constrain a specific dimension, or `--any-platform` for a command available across worker platforms. See the [hardware and resources guide](hardware-resources.md) for worker capacity and request options.
 
 Each stream retains its first 64 KiB. The worker continues draining excess output and reports truncation. After completion, `mesh logs JOB_ID` writes the two raw streams to the corresponding local streams. `mesh inspect JOB_ID` reports elapsed milliseconds and any exit code, terminating signal, or execution error. `mesh jobs --before JOB_ID --limit 100` pages through older jobs.
 
@@ -44,4 +44,4 @@ cargo test --locked -p mesh --test cluster
 cargo test --locked --workspace
 ```
 
-The cluster tests launch the actual binaries on dynamically assigned loopback ports and exercise dispatch, concurrency, result capture, cancellation, restart, and lease loss. Each worker runs one job at a time. The controller applies a per-connection RPC concurrency limit. SQLite serializes short transactions, and output bounds keep individual reports small. Database size grows with retained jobs and results. There is no retention policy in this implementation.
+The cluster tests launch the actual binaries on dynamically assigned loopback ports and exercise dispatch, concurrency, result capture, cancellation, restart, and lease loss. Workers default to one concurrent job. Administrators can raise concurrency within their reservation capacity. The controller applies a per-connection RPC concurrency limit. SQLite serializes short transactions, and output bounds keep individual reports small. Database size grows with retained jobs and results. There is no retention policy in this implementation.

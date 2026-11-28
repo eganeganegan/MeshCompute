@@ -6,13 +6,15 @@ use std::{
 };
 
 use mesh_protocol::v1::{
-    AssignedTask, Capabilities, Job, JobLogs, JobState, ReportRequest, Task, Worker,
+    AssignedTask, Attempt, Capabilities, Job, JobLogs, JobState, ReportRequest, Task, Worker,
 };
 use prost::Message;
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, types::Type,
 };
 use tonic::Code;
+
+use crate::resources;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -28,7 +30,8 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-const JOB_COLUMNS: &str = "id, state, task, attempt, worker_id, result, submitted_at, reason";
+const JOB_COLUMNS: &str =
+    "id, state, task, attempt, worker_id, result, submitted_at, reason, reservation";
 const QUEUED: i32 = JobState::Queued as i32;
 const RUNNING: i32 = JobState::Running as i32;
 const CANCELLING: i32 = JobState::Cancelling as i32;
@@ -74,10 +77,19 @@ impl Store {
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
         )?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? {
-            0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1 => (),
-            version => bail!("unsupported Mesh database schema version {version}"),
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+        if version == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+        } else if version > 2 {
+            bail!("unsupported Mesh database schema version {version}");
+        }
+        if version < 2 {
+            tx.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN reservation BLOB;
+                 DROP INDEX one_active_job_per_worker;
+                 CREATE INDEX jobs_active_worker ON jobs(worker_id) WHERE state IN (2, 3);
+                 PRAGMA user_version = 2;",
+            )?;
         }
         tx.commit()?;
         Ok(Self { conn, _lock: lock })
@@ -105,7 +117,7 @@ impl Store {
         session: &[u8],
         name: &str,
         caps: &Capabilities,
-    ) -> Result<bool> {
+    ) -> Result<Vec<Attempt>> {
         self.write(now, |tx| {
             let changed = tx.execute(
                 "INSERT INTO workers(id, session, name, caps, os, arch, seen_at, expires_at)
@@ -131,11 +143,17 @@ impl Store {
                     "worker identity already has a live session",
                 ));
             }
-            cancel_requested(tx, id)
+            cancellations(tx, id)
         })
     }
 
-    pub fn heartbeat(&mut self, now: i64, ttl: i64, id: &str, session: &[u8]) -> Result<bool> {
+    pub fn heartbeat(
+        &mut self,
+        now: i64,
+        ttl: i64,
+        id: &str,
+        session: &[u8],
+    ) -> Result<Vec<Attempt>> {
         self.write(now, |tx| {
             let changed = tx.execute(
                 "UPDATE workers SET seen_at=?1, expires_at=?2
@@ -143,7 +161,7 @@ impl Store {
                 params![now, now + ttl, id, session],
             )?;
             live(changed == 1)?;
-            cancel_requested(tx, id)
+            cancellations(tx, id)
         })
     }
 
@@ -197,33 +215,63 @@ impl Store {
         })
     }
 
-    pub fn acquire(&mut self, now: i64, id: &str, session: &[u8]) -> Result<Option<AssignedTask>> {
+    pub fn acquire(
+        &mut self,
+        now: i64,
+        id: &str,
+        session: &[u8],
+        known: Option<&[Attempt]>,
+    ) -> Result<Option<AssignedTask>> {
         self.write(now, |tx| {
             require_live(tx, now, id, session)?;
-            let active = tx.query_row(
-                "SELECT id, state, task, attempt FROM jobs WHERE worker_id=?1 AND state IN (2,3)",
-                [id], assignment,
-            ).optional()?;
-            if active.is_some() {
-                return Ok(active);
-            }
-            let candidate = tx
-                .query_row(
-                    "SELECT j.id FROM jobs j JOIN workers w ON w.id=?1
-                 WHERE j.state=1 AND (j.os IS NULL OR (j.os=w.os AND j.arch=w.arch))
-                 ORDER BY j.id LIMIT 1",
-                    [id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?;
-            let Some(job_id) = candidate else {
-                return Ok(None);
+            let active = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, state, task, attempt, reservation FROM jobs
+                     WHERE worker_id=?1 AND state IN (2,3) ORDER BY id",
+                )?;
+                stmt.query_map([id], assignment)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            if let Some(missing) = active.iter().find(|job| {
+                !known.is_some_and(|known| known.iter().any(|attempt| {
+                    attempt.job_id == job.job_id && attempt.attempt == job.attempt
+                }))
+            }) {
+                return Ok(Some(missing.clone()));
+            }
+            let mut capacity = resources::capacity(tx.query_row(
+                "SELECT caps FROM workers WHERE id=?1", [id], |row| message(row, 0)
+            )?);
+            if known.is_none() { capacity.max_concurrency = 1; }
+            if active.len() >= capacity.max_concurrency as usize { return Ok(None); }
+            let reservations: Vec<_> = active.into_iter()
+                .map(|job| job.reservation.unwrap_or_else(resources::legacy_reservation))
+                .collect();
+            let candidate = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT j.id, j.task FROM jobs j JOIN workers w ON w.id=?1
+                     WHERE j.state=1 AND (j.os IS NULL OR
+                        ((j.os='' OR j.os=w.os) AND (j.arch='' OR j.arch=w.arch)))
+                     ORDER BY j.id",
+                )?;
+                let mut rows = stmt.query([id])?;
+                let mut candidate = None;
+                while let Some(row) = rows.next()? {
+                    let task: Task = message(row, 1)?;
+                    if known.is_none() && task.resources.is_some() {
+                        continue;
+                    }
+                    if let Some(reservation) = resources::reserve(&capacity, &reservations, task.resources.as_ref()) {
+                        candidate = Some((row.get::<_, i64>(0)?, reservation));
+                        break;
+                    }
+                }
+                candidate
+            };
+            let Some((job_id, reservation)) = candidate else { return Ok(None); };
             let task = tx.query_row(
-                "UPDATE jobs SET state=?1, worker_id=?2, attempt=attempt+1, reason=''
-                 WHERE id=?3 AND state=1 RETURNING id, state, task, attempt",
-                params![RUNNING, id, job_id],
-                assignment,
+                "UPDATE jobs SET state=?1, worker_id=?2, attempt=attempt+1, reason='', reservation=?4
+                 WHERE id=?3 AND state=1 RETURNING id, state, task, attempt, reservation",
+                params![RUNNING, id, job_id, reservation.encode_to_vec()], assignment,
             )?;
             Ok(Some(task))
         })
@@ -344,6 +392,7 @@ fn expire(conn: &Connection, now: i64) -> rusqlite::Result<()> {
         "UPDATE jobs SET
             state=CASE WHEN state=3 THEN 6 WHEN attempt < max_attempts THEN 1 ELSE 7 END,
             worker_id=CASE WHEN state=2 AND attempt < max_attempts THEN NULL ELSE worker_id END,
+            reservation=CASE WHEN state=2 AND attempt < max_attempts THEN NULL ELSE reservation END,
             reason=CASE WHEN state=3 THEN 'worker lease ended during cancellation'
                         WHEN attempt < max_attempts THEN 'retrying after worker lease ended'
                         ELSE 'worker lease ended before reporting a result' END
@@ -372,12 +421,16 @@ fn live(valid: bool) -> Result<()> {
     Ok(())
 }
 
-fn cancel_requested(conn: &Connection, id: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE worker_id=?1 AND state=?2)",
-        params![id, CANCELLING],
-        |row| row.get(0),
-    )?)
+fn cancellations(conn: &Connection, id: &str) -> Result<Vec<Attempt>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT id, attempt FROM jobs WHERE worker_id=?1 AND state=?2")?;
+    let rows = stmt.query_map(params![id, CANCELLING], |row| {
+        Ok(Attempt {
+            job_id: row.get::<_, i64>(0)? as u64,
+            attempt: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn read_job(conn: &Connection, id: i64) -> Result<Job> {
@@ -400,6 +453,7 @@ fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
         result: optional_message(row, 5)?,
         submitted_at_ms: row.get::<_, i64>(6)? as u64,
         reason: row.get(7)?,
+        reservation: optional_message(row, 8)?,
     })
 }
 
@@ -410,6 +464,7 @@ fn assignment(row: &Row<'_>) -> rusqlite::Result<AssignedTask> {
         cancel_requested: row.get::<_, i32>(1)? == CANCELLING,
         argv: task.argv,
         attempt: row.get(3)?,
+        reservation: optional_message(row, 4)?,
     })
 }
 
@@ -450,6 +505,7 @@ mod tests {
             arch: "aarch64".into(),
             cpu_parallelism: 2,
             system_memory_bytes: None,
+            ..Default::default()
         };
         store.register(10, 10, worker, &old, "", &caps).unwrap();
         let job = store
@@ -462,19 +518,20 @@ mod tests {
                         arch: "aarch64".into(),
                     }),
                     max_attempts: 2,
+                    resources: None,
                 },
                 None,
             )
             .unwrap();
-        let first = store.acquire(12, worker, &old).unwrap().unwrap();
+        let first = store.acquire(12, worker, &old, None).unwrap().unwrap();
         assert_eq!(first.attempt, 1);
-        assert_eq!(store.acquire(13, worker, &old).unwrap(), Some(first));
+        assert_eq!(store.acquire(13, worker, &old, None).unwrap(), Some(first));
         assert!(matches!(
             store.register(14, 10, worker, &new, "", &caps),
             Err(Error::Rpc(Code::Aborted, _))
         ));
         store.register(20, 10, worker, &new, "", &caps).unwrap();
-        let second = store.acquire(21, worker, &new).unwrap().unwrap();
+        let second = store.acquire(21, worker, &new, None).unwrap().unwrap();
         assert_eq!(second.attempt, 2);
         let mut report = ReportRequest {
             credentials: None,
@@ -513,6 +570,7 @@ mod tests {
             arch: "aarch64".into(),
             cpu_parallelism: 2,
             system_memory_bytes: None,
+            ..Default::default()
         };
         store
             .register(10, 100, "worker", &session, "", &caps)
@@ -521,9 +579,15 @@ mod tests {
             argv: vec!["echo".into()],
             platform: None,
             max_attempts: 1,
+            resources: None,
         };
         let job = store.submit(11, task, None).unwrap();
-        assert!(store.acquire(12, "worker", &session).unwrap().is_some());
+        assert!(
+            store
+                .acquire(12, "worker", &session, None)
+                .unwrap()
+                .is_some()
+        );
 
         store.disconnect(13, "worker", &session).unwrap();
 
@@ -540,6 +604,130 @@ mod tests {
         assert!(Store::open(&path).is_err());
         drop(first);
         Store::open(&path).unwrap();
+    }
+
+    #[test]
+    fn migrates_v1_and_restores_reservations_after_restart() {
+        use mesh_protocol::v1::{ResourceCapacity, ResourceRequest};
+        let directory = DatabaseDirectory::new();
+        let path = directory.0.join("test.db");
+        let previous = Connection::open(&path).unwrap();
+        previous.execute_batch(include_str!("schema.sql")).unwrap();
+        let legacy_task = Task {
+            argv: vec!["echo".into()],
+            max_attempts: 1,
+            ..Default::default()
+        };
+        previous
+            .execute(
+                "INSERT INTO jobs(task,max_attempts,state,submitted_at) VALUES (?1,1,1,9)",
+                [legacy_task.encode_to_vec()],
+            )
+            .unwrap();
+        drop(previous);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.get(10, 1).unwrap().task, Some(legacy_task));
+        let session = [7; 16];
+        let caps = Capabilities {
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            cpu_parallelism: 4,
+            system_memory_bytes: Some(16),
+            capacity: Some(ResourceCapacity {
+                cpu_slots: 4,
+                max_concurrency: 3,
+                memory_bytes: Some(16),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store
+            .register(10, 100, "test", &session, "", &caps)
+            .unwrap();
+        let task = Task {
+            argv: vec!["echo".into()],
+            platform: Some(Platform {
+                os: String::new(),
+                arch: "aarch64".into(),
+            }),
+            max_attempts: 1,
+            resources: Some(ResourceRequest {
+                cpus: 2,
+                memory_bytes: 8,
+                ..Default::default()
+            }),
+        };
+        let large = store.submit(11, task.clone(), None).unwrap().id;
+        let waiting = store.submit(11, task, None).unwrap().id;
+        let first = store
+            .acquire(12, "test", &session, Some(&[]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.job_id, 1);
+        let mut known = vec![Attempt {
+            job_id: first.job_id,
+            attempt: first.attempt,
+        }];
+
+        let second = store
+            .acquire(13, "test", &session, Some(&known))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.job_id, large);
+        assert_eq!(second.reservation.as_ref().unwrap().host_memory_bytes, 8);
+        // A response lost between controller and worker is replayed intact.
+        assert_eq!(
+            store.acquire(14, "test", &session, Some(&known)).unwrap(),
+            Some(second.clone())
+        );
+        known.push(Attempt {
+            job_id: large,
+            attempt: second.attempt,
+        });
+
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.get(15, large as i64).unwrap().reservation,
+            second.reservation
+        );
+        assert!(
+            store
+                .acquire(15, "test", &session, Some(&known))
+                .unwrap()
+                .is_none()
+        );
+        store.cancel(16, large as i64).unwrap();
+        assert_eq!(
+            store.heartbeat(17, 100, "test", &session).unwrap(),
+            std::slice::from_ref(&known[1])
+        );
+        store
+            .report(
+                18,
+                "test",
+                &session,
+                ReportRequest {
+                    job_id: large,
+                    attempt: second.attempt,
+                    credentials: None,
+                    result: Some(ResultSummary {
+                        exit_code: Some(0),
+                        ..Default::default()
+                    }),
+                    logs: Some(JobLogs::default()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .acquire(19, "test", &session, Some(&known))
+                .unwrap()
+                .unwrap()
+                .job_id,
+            waiting
+        );
     }
 
     struct DatabaseDirectory(std::path::PathBuf);

@@ -1,6 +1,8 @@
 mod cli;
 mod controller;
+mod enforcement;
 mod execution;
+mod resources;
 mod store;
 mod worker;
 

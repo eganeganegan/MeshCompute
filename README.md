@@ -28,6 +28,17 @@ Commands run under the worker's OS account. Use dedicated workers within a trust
 
 For local discovery, run `cargo run --locked --quiet -p mesh-worker -- inspect`. See the [field and exit status contract](docs/design/worker-inspection.md).
 
+## Resource requests
+
+```sh
+mesh submit --cpus 4 --mem 8G -- ./simulate
+mesh submit --gpu 1 --backend metal -- ./metal-solver
+mesh submit --arch arm64 -- ./simulate
+mesh submit --requires gromacs -- gmx --version
+```
+
+Use the [hardware and resources guide](docs/design/hardware-resources.md) for inventory, worker concurrency, calibration, and Linux enforcement.
+
 ## Development
 
 ```sh

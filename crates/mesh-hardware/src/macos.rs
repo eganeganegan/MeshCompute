@@ -1,0 +1,127 @@
+use std::{
+    ffi::{CStr, CString},
+    mem::size_of,
+    ptr,
+};
+
+use super::{CoreClass, Gpu, Platform, Power, Thermal};
+
+#[derive(Default, serde::Deserialize)]
+struct AppleInventory {
+    gpus: Option<Vec<Gpu>>,
+    power: Option<Power>,
+    thermal: Option<Thermal>,
+    available_memory_bytes: Option<u64>,
+}
+
+unsafe extern "C" {
+    fn mesh_apple_inventory() -> *mut libc::c_char;
+}
+
+pub(super) fn discover() -> Platform {
+    // SAFETY: the shim returns an owned, malloc-allocated NUL-terminated buffer or null.
+    let pointer = unsafe { mesh_apple_inventory() };
+    let inventory: AppleInventory = if pointer.is_null() {
+        AppleInventory::default()
+    } else {
+        // SAFETY: pointer is live through decoding and is released exactly once.
+        let inventory = serde_json::from_slice(unsafe { CStr::from_ptr(pointer) }.to_bytes())
+            .unwrap_or_default();
+        unsafe { libc::free(pointer.cast()) };
+        inventory
+    };
+    let total = total_memory();
+    let available = inventory
+        .available_memory_bytes
+        .map(|bytes| bytes.min(total.unwrap_or(u64::MAX)));
+    let unified_memory = inventory.gpus.as_ref().and_then(|gpus| {
+        (!gpus.is_empty() && gpus.iter().all(|gpu| gpu.unified_memory.is_some()))
+            .then(|| gpus.iter().all(|gpu| gpu.unified_memory == Some(true)))
+    });
+    let topology: Vec<_> = (0..sys_u32("hw.nperflevels").unwrap_or(0).min(32))
+        .filter_map(|level| {
+            let key = format!("hw.perflevel{level}");
+            Some(CoreClass {
+                class: sys_string(&format!("{key}.name"))?,
+                physical_cores: sys_u32(&format!("{key}.physicalcpu")),
+                logical_cores: sys_u32(&format!("{key}.logicalcpu")),
+            })
+        })
+        .collect();
+    let mut extensions = Vec::new();
+    #[cfg(target_arch = "aarch64")]
+    {
+        macro_rules! detect {
+            ($($feature:tt),+) => {
+                $(if std::arch::is_aarch64_feature_detected!($feature) { extensions.push($feature.into()); })+
+            }
+        }
+        detect!(
+            "neon", "aes", "sha2", "sha3", "crc", "lse", "dotprod", "fp16", "i8mm", "bf16"
+        );
+    }
+    Platform {
+        cpu_model: sys_string("machdep.cpu.brand_string"),
+        physical_cores: sys_u32("hw.physicalcpu"),
+        logical_cores: sys_u32("hw.logicalcpu"),
+        instruction_sets: (!extensions.is_empty()).then_some(extensions),
+        core_topology: (!topology.is_empty()).then_some(topology),
+        system_memory_bytes: total,
+        available_memory_bytes: available,
+        memory_limit_bytes: total,
+        gpus: inventory.gpus,
+        unified_memory,
+        power: inventory.power,
+        thermal: inventory.thermal,
+    }
+}
+
+fn sys_u32(name: &str) -> Option<u32> {
+    let bytes = sysctl(name, size_of::<u32>())?;
+    Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+}
+
+fn sys_string(name: &str) -> Option<String> {
+    let bytes = sysctl(name, 256)?;
+    let value = CStr::from_bytes_until_nul(&bytes).ok()?.to_str().ok()?;
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn sysctl(name: &str, capacity: usize) -> Option<Vec<u8>> {
+    let key = CString::new(name).ok()?;
+    let mut bytes = vec![0; capacity];
+    let mut size = capacity;
+    // SAFETY: key is NUL-terminated and bytes provides size writable bytes.
+    let result = unsafe {
+        libc::sysctlbyname(
+            key.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || size > capacity {
+        return None;
+    }
+    bytes.truncate(size);
+    Some(bytes)
+}
+
+fn total_memory() -> Option<u64> {
+    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+    let mut bytes = 0u64;
+    let mut size = size_of::<u64>();
+    // SAFETY: the MIB and output buffer are valid and this is a read-only query.
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&mut bytes as *mut u64).cast(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && size == size_of::<u64>() && bytes > 0).then_some(bytes)
+}

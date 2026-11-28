@@ -224,6 +224,87 @@ fn expires_disconnected_workers_and_fences_lost_assignments() {
     assert_ne!(first["worker_id"], second["worker_id"]);
 }
 
+#[test]
+fn registers_calibration_and_schedules_compatible_jobs_in_parallel() {
+    if thread::available_parallelism().unwrap().get() < 2 {
+        return;
+    }
+    let mut cluster = Cluster::new();
+    cluster.worker_with_options(
+        "resource-worker",
+        &[
+            "--cpu-slots",
+            "2",
+            "--max-concurrency",
+            "2",
+            "--benchmark",
+            "--labels",
+            "lab",
+            "--exclusive",
+            "microscope",
+            "--probe-executables",
+            "sh",
+        ],
+    );
+    cluster.wait_for_nodes(1);
+    let nodes = cluster.json(&["nodes"]);
+    let caps = &nodes[0]["capabilities"];
+    assert_eq!(caps["capacity"]["max_concurrency"], 2);
+    assert!(caps["hardware"]["cpu_parallelism"].as_u64().unwrap() >= 2);
+    assert!(
+        caps["calibration"]["network_echo_bytes_per_second"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    let arch = if std::env::consts::ARCH == "aarch64" {
+        "arm64"
+    } else {
+        std::env::consts::ARCH
+    };
+
+    let first = cluster.json(&[
+        "submit",
+        "--arch",
+        arch,
+        "--requires",
+        "sh",
+        "--labels",
+        "lab",
+        "--exclusive",
+        "microscope",
+        "--",
+        "/bin/sh",
+        "-c",
+        "sleep 3",
+    ]);
+    let first_id = first["id"].as_u64().unwrap();
+    cluster.wait_for_job(first_id, "running");
+    let blocked_id = cluster.json(&[
+        "submit",
+        "--exclusive",
+        "microscope",
+        "--",
+        "/bin/echo",
+        "exclusive",
+    ])["id"]
+        .as_u64()
+        .unwrap();
+    let parallel_id = cluster.submit(&["/bin/sh", "-c", r#"sleep 2; printf %s "$MESH_CPU_SLOTS""#]);
+    let running = cluster.wait_for_job(parallel_id, "running");
+    assert_eq!(
+        running["worker_id"],
+        cluster.json(&["inspect", &first_id.to_string()])["worker_id"]
+    );
+    assert_eq!(
+        cluster.json(&["inspect", &blocked_id.to_string()])["state"],
+        "queued"
+    );
+    cluster.wait_for_job(parallel_id, "succeeded");
+    assert_eq!(cluster.logs(parallel_id).stdout, b"1");
+    cluster.wait_for_job(blocked_id, "succeeded");
+}
+
 struct Cluster {
     controller: Option<Process>,
     workers: Vec<Process>,
@@ -283,11 +364,16 @@ impl Cluster {
     }
 
     fn worker(&mut self, name: &str) {
+        self.worker_with_options(name, &[]);
+    }
+
+    fn worker_with_options(&mut self, name: &str, options: &[&str]) {
         let child = self
             .command()
             .env_remove("MESH_OPERATOR_TOKEN")
             .env("MESH_WORKER_TOKEN", WORKER)
             .args(["worker", "start", "--name", name])
+            .args(options)
             .spawn()
             .unwrap();
         self.workers.push(Process(child));

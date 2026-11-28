@@ -6,7 +6,7 @@
 | --- | --- |
 | `mesh` | Controller, SQLite state, worker daemon, subprocess execution, and operator CLI. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
-| `mesh-hardware` | Discover CPU parallelism, executable platform, and system memory through native facilities. |
+| `mesh-hardware` | Probe platform, CPU, memory, accelerators, executables, network, power, and thermal state. Run local calibration. |
 | `mesh-worker` | Expose local discovery as a versioned JSON record through `mesh-worker inspect`. |
 
 ```mermaid
@@ -20,10 +20,10 @@ flowchart TD
 ### Control plane and execution
 
 - Tokio and Tonic serve authenticated operator and worker APIs. Worker IDs derive from private per-worker keys. A session nonce identifies a running daemon and fences another daemon using the same identity.
-- The worker connects outbound and acquires one task at a time. The controller selects the oldest compatible queued task by requested OS and architecture. The command resolves on the worker's filesystem and uses that system's installed ABI.
+- The worker connects outbound and acquires tasks up to its configured concurrency. The controller selects the oldest queued task that fits platform, CPU, memory, GPU, executable, label, and exclusivity requirements. It persists reservations with the attempt. Commands resolve on the worker's filesystem and use that system's installed ABI.
 - SQLite in WAL mode holds job state and logs. A single blocking database slot serializes transactions outside the Tokio executor. Acquiring the same assignment and repeating an acknowledged result are safe to retry.
 - A lease fences reports by worker and attempt. When a lease expires, the controller records a lost job or requeues it if the submitter authorized another attempt. A worker also stops its process group on its local lease deadline.
-- The [runtime guide](docs/design/native-runtime.md) describes worker enrollment, TLS, allowed transitions, and operational limits.
+- The [runtime guide](docs/design/native-runtime.md) describes worker enrollment, TLS, and job transitions. The [hardware and resources guide](docs/design/hardware-resources.md) describes discovery, calibration, admission, and optional Linux enforcement.
 
 ## Planned subsystems
 

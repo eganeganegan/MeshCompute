@@ -8,9 +8,11 @@ service WorkerService {
   rpc Acquire(AcquireRequest) returns (Assignment);
   rpc Report(ReportRequest) returns (Ack);
   rpc Disconnect(DisconnectRequest) returns (Ack);
+  rpc Probe(ProbeRequest) returns (ProbeResponse);
 }
 
 service OperatorService {
+  rpc Features(Ack) returns (ControllerFeatures);
   rpc Submit(SubmitRequest) returns (Job);
   rpc ListJobs(ListJobsRequest) returns (JobList);
   rpc GetJob(JobRequest) returns (Job);
@@ -20,6 +22,7 @@ service OperatorService {
 }
 
 message Ack {}
+message ControllerFeatures { uint32 resource_protocol = 1; }
 message WorkerCredentials {
   // The controller derives the worker ID from the persistent 32-byte secret.
   bytes key = 1;
@@ -31,20 +34,72 @@ message Capabilities {
   string arch = 2;
   uint32 cpu_parallelism = 3;
   optional uint64 system_memory_bytes = 4;
+  ResourceCapacity capacity = 5;
+  // Additive, versioned inventory produced by mesh-hardware.
+  bytes inventory_json = 6;
+  bytes calibration_json = 7;
 }
+message ResourceCapacity {
+  uint32 cpu_slots = 1;
+  optional uint64 memory_bytes = 2;
+  uint32 max_concurrency = 3;
+  repeated GpuDevice gpus = 4;
+  repeated string executables = 5;
+  repeated string labels = 6;
+  repeated string exclusive = 7;
+  bool cgroup_enforcement = 8;
+}
+message GpuDevice {
+  string id = 1;
+  string backend = 2;
+  string selector = 3;
+  optional uint64 memory_bytes = 4;
+  // Charge explicit GPU memory against host capacity when dedicated memory is unconfirmed.
+  bool shares_host_memory = 5;
+}
+message ResourceRequest {
+  uint32 cpus = 1;
+  uint64 memory_bytes = 2;
+  uint32 gpu_count = 3;
+  uint64 gpu_memory_bytes = 4;
+  string backend = 5;
+  repeated string requires = 6;
+  repeated string labels = 7;
+  repeated string exclusive = 8;
+}
+message Reservation {
+  uint32 cpus = 1;
+  uint64 memory_bytes = 2;
+  uint64 host_memory_bytes = 3;
+  uint64 gpu_memory_bytes = 4;
+  repeated GpuDevice gpus = 5;
+  repeated string exclusive = 6;
+}
+message Attempt {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+}
+message ProbeRequest { bytes data = 1; }
+message ProbeResponse { bytes data = 1; }
 message RegisterRequest {
   WorkerCredentials credentials = 1;
   string name = 2;
   Capabilities capabilities = 3;
 }
 message HeartbeatRequest { WorkerCredentials credentials = 1; }
-message AcquireRequest { WorkerCredentials credentials = 1; }
+message AcquireRequest {
+  WorkerCredentials credentials = 1;
+  repeated Attempt known = 2;
+  // Legacy workers always use a single slot.
+  bool multi_slot = 3;
+}
 message DisconnectRequest { WorkerCredentials credentials = 1; }
 message Lease {
   string worker_id = 1;
   uint32 valid_for_ms = 2;
   uint32 heartbeat_every_ms = 3;
   bool cancel_requested = 4;
+  repeated Attempt cancellations = 5;
 }
 message Platform {
   string os = 1;
@@ -56,6 +111,7 @@ message Task {
   // Empty platform opts in to resolution on any worker.
   Platform platform = 2;
   uint32 max_attempts = 3;
+  ResourceRequest resources = 4;
 }
 message SubmitRequest {
   Task task = 1;
@@ -70,6 +126,7 @@ message AssignedTask {
   uint32 attempt = 2;
   repeated string argv = 3;
   bool cancel_requested = 4;
+  Reservation reservation = 5;
 }
 enum JobState {
   JOB_STATE_UNSPECIFIED = 0;
@@ -109,6 +166,7 @@ message Job {
   ResultSummary result = 6;
   uint64 submitted_at_ms = 7;
   string reason = 8;
+  Reservation reservation = 9;
 }
 message JobRequest { uint64 job_id = 1; }
 message ListJobsRequest {

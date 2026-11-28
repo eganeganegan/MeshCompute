@@ -18,3 +18,8 @@ Future networked milestones should report dispatch throughput and latency percen
 ## Native command dispatch
 
 Use the local cluster setup in the README and submit the same native command with one worker and then two. Hold the command, job count, database location, and machine power state constant. Time from the first submission to the last accepted result and record per-job execution duration separately. Also record whether the controller and workers share a host. The process integration test is a correctness check. Its test duration is unsuitable as a throughput measurement.
+
+
+## Worker calibration
+
+Run `cargo run --locked --release -p mesh-worker -- inspect --benchmark` for local samples. Run a release worker with `--benchmark` to include the actual worker-to-controller path. Each report gives a timestamp, elementary integer and floating-point operation rates, copy payload bytes per second, synced storage write bytes per second, and gRPC echo payload bytes per second where available. Repeat under matching compiler, filesystem, and power conditions and retain all samples. See the [calibration guide](../design/hardware-resources.md#calibration).

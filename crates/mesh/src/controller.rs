@@ -24,7 +24,7 @@ use tonic::{
 };
 
 use crate::{
-    MAX_LOG_BYTES, Token, shutdown,
+    MAX_LOG_BYTES, Token, resources, shutdown,
     store::{Error, Store},
     worker_id,
 };
@@ -137,12 +137,13 @@ impl Controller {
         .map_err(internal)?
     }
 
-    fn lease(&self, id: String, cancel_requested: bool) -> Lease {
+    fn lease(&self, id: String, cancellations: Vec<Attempt>) -> Lease {
         Lease {
             worker_id: id,
             valid_for_ms: self.ttl_ms,
             heartbeat_every_ms: (self.ttl_ms / 4).min(1000),
-            cancel_requested,
+            cancel_requested: !cancellations.is_empty(),
+            cancellations,
         }
     }
 }
@@ -158,6 +159,9 @@ impl WorkerService for Controller {
         if !identifier(&caps.os)
             || !identifier(&caps.arch)
             || caps.cpu_parallelism == 0
+            || !resources::valid_capacity(&caps)
+            || !valid_json(&caps.inventory_json)
+            || !valid_json(&caps.calibration_json)
             || caps.system_memory_bytes == Some(0)
             || request.name.len() > 128
             || request.name.chars().any(char::is_control)
@@ -185,11 +189,30 @@ impl WorkerService for Controller {
     }
 
     async fn acquire(&self, request: Request<AcquireRequest>) -> Reply<Assignment> {
-        let (id, session) = credentials(authorize(request, &self.worker_token)?.credentials)?;
+        let request = authorize(request, &self.worker_token)?;
+        if request.known.len() > 2 * resources::MAX_SLOTS as usize {
+            return Err(invalid("too many acknowledged assignments"));
+        }
+        let (id, session) = credentials(request.credentials)?;
         let task = self
-            .db(move |store, now| store.acquire(now, &id, &session))
+            .db(move |store, now| {
+                store.acquire(
+                    now,
+                    &id,
+                    &session,
+                    request.multi_slot.then_some(request.known.as_slice()),
+                )
+            })
             .await?;
         Ok(Response::new(Assignment { task }))
+    }
+
+    async fn probe(&self, request: Request<ProbeRequest>) -> Reply<ProbeResponse> {
+        let request = authorize(request, &self.worker_token)?;
+        if request.data.len() > 128 * 1024 {
+            return Err(invalid("calibration payload exceeds 128 KiB"));
+        }
+        Ok(Response::new(ProbeResponse { data: request.data }))
     }
 
     async fn report(&self, request: Request<ReportRequest>) -> Reply<Ack> {
@@ -229,9 +252,19 @@ impl WorkerService for Controller {
 
 #[tonic::async_trait]
 impl OperatorService for Controller {
+    async fn features(&self, request: Request<Ack>) -> Reply<ControllerFeatures> {
+        authorize(request, &self.operator_token)?;
+        Ok(Response::new(ControllerFeatures {
+            resource_protocol: 1,
+        }))
+    }
+
     async fn submit(&self, request: Request<SubmitRequest>) -> Reply<Job> {
         let request = authorize(request, &self.operator_token)?;
-        let task = request.task.ok_or_else(|| invalid("task is required"))?;
+        let mut task = request.task.ok_or_else(|| invalid("task is required"))?;
+        if let Some(platform) = &mut task.platform {
+            platform.arch = resources::canonical_arch(&platform.arch).to_string();
+        }
         validate_task(&task)?;
         let key = match request.request_id.len() {
             0 => None,
@@ -322,14 +355,26 @@ fn validate_task(task: &Task) -> Checked<()> {
     {
         return Err(invalid("invalid task arguments or attempt limit"));
     }
-    if task
-        .platform
-        .as_ref()
-        .is_some_and(|p| !identifier(&p.os) || !identifier(&p.arch))
-    {
+    if task.platform.as_ref().is_some_and(|p| {
+        (!p.os.is_empty() && !identifier(&p.os)) || (!p.arch.is_empty() && !identifier(&p.arch))
+    }) {
         return Err(invalid("invalid task platform"));
     }
+    if task
+        .resources
+        .as_ref()
+        .is_some_and(|request| !resources::valid_request(request))
+    {
+        return Err(invalid("invalid resource request"));
+    }
     Ok(())
+}
+
+fn valid_json(bytes: &[u8]) -> bool {
+    bytes.is_empty()
+        || (bytes.len() <= 64 * 1024
+            && serde_json::from_slice::<serde_json::Value>(bytes)
+                .is_ok_and(|json| json.is_object()))
 }
 
 fn identifier(value: &str) -> bool {

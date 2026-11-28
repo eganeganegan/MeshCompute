@@ -1,6 +1,6 @@
 # Worker inspection
 
-Run `mesh-worker inspect` to obtain one newline-terminated JSON object on stdout. Successful inspection exits with status 0. Invalid invocation exits with status 2 and prints usage to stderr. A runtime inspection failure exits with status 1 and prints a diagnostic to stderr.
+Run `mesh-worker inspect` or `mesh-worker inspect --benchmark` to obtain one newline-terminated JSON object on stdout. Successful inspection exits with status 0. Invalid invocation exits with status 2 and prints usage to stderr. A runtime inspection failure exits with status 1 and prints a diagnostic to stderr.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -14,4 +14,4 @@ Consumers should ignore added fields within a schema version. Resolve compatibil
 
 On Linux, memory comes from the kernel's `MemTotal` field in `/proc/meminfo`. On macOS, it comes from `HW_MEMSIZE` via a read-only `sysctl`. In a container or VM, interpret memory as the total visible to that probe. Future scheduling will require explicit detection of job limits and reserved memory before admitting workloads. On other operating systems, the memory field is `null`.
 
-The CPU figure is a parallelism estimate and does not identify distinct core types or current CPU load. Discovery performs one CPU query and one memory query per invocation. It creates no background processes, invokes no external commands, and loads no accelerator libraries.
+The CPU figure is a usable parallelism estimate. The report separately includes CPU model, topology, instruction sets, available memory, storage, GPUs, executable names, network interfaces, power, and temperature where supported. See the [platform coverage table](hardware-resources.md#platform-coverage) for sources and limitations. Calibration is opt-in and adds a `calibration` object, with the network measurement unavailable in local inspection.
