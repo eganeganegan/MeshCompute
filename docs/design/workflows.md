@@ -58,3 +58,5 @@ cargo run --locked --release -p mesh-workflow -- benchmark --tasks 80 --width 8 
 ```
 
 The execution benchmark adds native process launch and polling, log and provenance creation, and durable state writes. It runs the binary's version command for each task in a fresh temporary directory. Record the source revision, command, JSON output, compiler, operating system, CPU, memory, filesystem, and power state.
+
+See the [Linux Mint measurements](../benchmarks/workflow-dag.md) for the measured overhead and verification details.
