@@ -89,3 +89,5 @@ cargo build --locked --release -p mesh
 ```
 
 Retain the JSON, source revision, Rust version, seeds, task count, and scheduling model version. The report includes makespan, CPU utilization, Jain fairness, throughput, starvation, mean wait, failures, and simulated scheduling overhead. These deterministic model results are regression data, not measurements of controller or worker throughput.
+
+Run the [fault injection harness](../design/fault-tolerance.md#validation-and-measurement) to measure recovery latency, lost application steps, and completion rates for controlled failures.

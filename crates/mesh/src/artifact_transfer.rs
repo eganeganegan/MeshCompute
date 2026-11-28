@@ -25,6 +25,7 @@ use crate::{Token, authenticated, rpc};
 
 const CHUNK_SIZE: usize = 256 * 1024;
 const TRANSFER_IDLE: Duration = Duration::from_secs(30);
+const UPLOAD_ATTEMPT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub struct Activity {
@@ -146,7 +147,7 @@ pub async fn upload_cached(
         return Ok(to_wire_descriptor(&descriptor));
     }
     let expected = descriptor.clone();
-    upload_stream(client, token, descriptor, move |sender| {
+    let upload = upload_stream(client, token, descriptor, move |sender| {
         let chunks = store.read_chunks(expected.digest, offset, CHUNK_SIZE, compression)?;
         let mut first = true;
         for chunk in chunks {
@@ -176,8 +177,8 @@ pub async fn upload_cached(
                 })?;
         }
         Ok(())
-    })
-    .await
+    });
+    tokio::time::timeout(UPLOAD_ATTEMPT, upload).await?
 }
 
 pub async fn download_cached(
@@ -474,18 +475,18 @@ async fn upload_stream(
     let (sender, receiver) = mpsc::channel(4);
     let producing = tokio::task::spawn_blocking(move || producer(sender));
     let request = authenticated(token, ReceiverStream::new(receiver));
-    let uploaded = client.upload(request).await?.into_inner();
+    let uploaded = client.upload(request).await;
     if let Err(error) = producing.await? {
         if error.kind() != std::io::ErrorKind::BrokenPipe {
             return Err(error.into());
         }
     }
-    let actual = from_wire_descriptor(&uploaded)?;
+    let actual = from_wire_descriptor(&uploaded?.into_inner())?;
     ensure!(
-        actual == descriptor,
+        actual.digest == descriptor.digest && actual.size == descriptor.size,
         "controller committed a different artifact"
     );
-    Ok(uploaded)
+    Ok(to_wire_descriptor(&descriptor))
 }
 
 fn produce_reader(

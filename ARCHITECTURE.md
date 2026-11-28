@@ -28,8 +28,8 @@ flowchart TD
 - The worker connects outbound and acquires tasks up to its configured concurrency. The controller checks platform, CPU, memory, GPU, executable, label, and exclusivity requirements. For artifact inputs, it compares eligible workers by estimated compute and transfer time. It persists reservations with the attempt. Commands use the worker's installed ABI.
 - SQLite in WAL mode holds job state and logs. A single blocking database slot serializes transactions outside the Tokio executor. Acquiring the same assignment and repeating an acknowledged result are safe to retry.
 - Artifact bytes remain outside SQLite. A dedicated streaming service writes verified SHA-256 objects atomically, resumes partial uploads, and feeds bounded worker-local LRU caches. Tasks map immutable digests into isolated relative paths and publish declared outputs plus attempt metadata.
-- A lease fences reports by worker and attempt. When a lease expires, the controller records a lost job or requeues it if the submitter authorized another attempt. A worker also stops its process group on its local lease deadline.
-- The [runtime guide](docs/design/native-runtime.md) describes worker enrollment, TLS, and job transitions. The [hardware and resources guide](docs/design/hardware-resources.md) describes discovery, calibration, admission, and optional Linux enforcement.
+- Worker sessions and execution attempts have separate leases. SQLite persists the execution ID, report receipt, and retry eligibility. The worker stops its process group on local expiry. The controller fences result and checkpoint publication by the active session and attempt. Application restart files are verified and selected by platform and backend.
+- The [runtime guide](docs/design/native-runtime.md) describes worker enrollment, TLS, and job transitions. The [fault tolerance guide](docs/design/fault-tolerance.md) describes retries, checkpointing, and worker maintenance. The [hardware and resources guide](docs/design/hardware-resources.md) describes discovery, calibration, admission, and optional Linux enforcement.
 
 ## Planned subsystems
 
