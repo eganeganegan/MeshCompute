@@ -9,6 +9,7 @@ use std::{
 };
 
 use serde_json::Value;
+use sha2::Digest as _;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mesh");
 const OPERATOR: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -134,45 +135,138 @@ fn reuses_directory_outputs_as_inputs_and_runs_a_staged_executable() {
 }
 
 #[tokio::test]
-async fn resumes_an_incomplete_upload_and_serves_concurrent_downloads() {
+async fn fault_resumes_an_incomplete_upload_after_controller_crash() {
     use mesh_protocol::v1::{
-        ArtifactChunk, ArtifactDescriptor, ArtifactKind,
-        artifact_service_client::ArtifactServiceClient,
+        artifact_service_client::ArtifactServiceClient, worker_service_client::WorkerServiceClient,
+        *,
     };
     use sha2::{Digest, Sha256};
     use tonic::Request;
 
-    let cluster = Cluster::new();
+    fn auth<T>(body: T) -> Request<T> {
+        let mut request = Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {WORKER}").parse().unwrap());
+        request
+    }
+
+    let mut cluster = Cluster::new();
+    let mut worker = WorkerServiceClient::connect(cluster.url.clone())
+        .await
+        .unwrap();
+    let credentials = Some(WorkerCredentials {
+        key: vec![14; 32],
+        session: vec![15; 16],
+    });
+    worker
+        .register(auth(RegisterRequest {
+            credentials: credentials.clone(),
+            name: "upload-fault".into(),
+            recovery_protocol: 1,
+            capabilities: Some(Capabilities {
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+                cpu_parallelism: 1,
+                cache: Some(ArtifactCacheInventory::default()),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+    let job = cluster.json(&["submit", "--output", "result.bin", "--", "/bin/true"])["id"]
+        .as_u64()
+        .unwrap();
+    let task = worker
+        .acquire(auth(AcquireRequest {
+            credentials: credentials.clone(),
+            multi_slot: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .task
+        .unwrap();
     let bytes = vec![0x2c; 1024 * 1024];
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
     let mut client = ArtifactServiceClient::connect(cluster.url.clone())
         .await
         .unwrap();
     let prefix = 32 * 1024;
+    let descriptor = ArtifactDescriptor {
+        digest: digest.clone(),
+        size: bytes.len() as u64,
+        kind: ArtifactKind::Output as i32,
+    };
     let first = ArtifactChunk {
-        artifact: Some(ArtifactDescriptor {
-            digest: digest.clone(),
-            size: bytes.len() as u64,
-            kind: ArtifactKind::Input as i32,
-        }),
+        artifact: Some(descriptor.clone()),
         data: bytes[..prefix].to_vec(),
         ..Default::default()
     };
-    let mut request = Request::new(tokio_stream::iter([first]));
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {OPERATOR}").parse().unwrap(),
+    assert_eq!(
+        client
+            .upload(auth(tokio_stream::iter([first])))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Aborted
+    );
+    let report = ReportRequest {
+        credentials,
+        job_id: job,
+        attempt: task.attempt,
+        execution_id: task.execution_id,
+        result: Some(ResultSummary {
+            exit_code: Some(0),
+            ..Default::default()
+        }),
+        logs: Some(JobLogs::default()),
+        outputs: vec![CollectedArtifact {
+            path: "result.bin".into(),
+            artifact: Some(descriptor),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        worker
+            .report(auth(report.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
     );
     assert_eq!(
-        client.upload(request).await.unwrap_err().code(),
-        tonic::Code::FailedPrecondition
+        cluster.json(&["inspect", &job.to_string()])["state"],
+        "running"
     );
     let partial = cluster.json(&["artifact", "status", &digest]);
     assert_eq!(partial["committed_size"], prefix);
     assert_eq!(partial["complete"], false);
+    let interrupted_at = Instant::now();
+    cluster.restart();
     let source = cluster.dir.join("source");
     fs::write(&source, &bytes).unwrap();
-    cluster.exec(&["artifact", "put", source.to_str().unwrap()]);
+    cluster.exec(&[
+        "artifact",
+        "put",
+        source.to_str().unwrap(),
+        "--kind",
+        "output",
+    ]);
+    let mut worker = WorkerServiceClient::connect(cluster.url.clone())
+        .await
+        .unwrap();
+    worker.report(auth(report.clone())).await.unwrap();
+    worker.report(auth(report)).await.unwrap();
+    assert_eq!(
+        cluster.json(&["inspect", &job.to_string()])["state"],
+        "succeeded"
+    );
+    eprintln!(
+        "{{\"scenario\":\"interrupted_upload\",\"retained_bytes\":{prefix},\"recovery_ms\":{},\"succeeded\":1,\"submitted\":1}}",
+        interrupted_at.elapsed().as_millis()
+    );
     thread::scope(|scope| {
         for i in 0..3 {
             let destination = cluster.dir.join(format!("download-{i}"));
@@ -861,4 +955,374 @@ fn wait_until<T>(mut poll: impl FnMut() -> Option<T>) -> T {
         );
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_network_partition_and_controller_crash_preserve_a_live_attempt() {
+    use tokio::{
+        io::copy_bidirectional,
+        net::{TcpListener, TcpStream},
+        sync::watch,
+    };
+
+    let mut cluster = Cluster::new();
+    let controller = cluster.url.strip_prefix("http://").unwrap().to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let (connected, connection) = watch::channel(true);
+    let proxy = tokio::spawn(async move {
+        while let Ok((mut worker, _)) = listener.accept().await {
+            let mut connected = connection.clone();
+            if !*connected.borrow_and_update() {
+                continue;
+            }
+            let controller = controller.clone();
+            tokio::spawn(async move {
+                if let Ok(mut controller) = TcpStream::connect(controller).await {
+                    tokio::select! {
+                        _ = connected.changed() => {},
+                        _ = copy_bidirectional(&mut worker, &mut controller) => {},
+                    }
+                }
+            });
+        }
+    });
+
+    cluster.worker_with_options("behind-proxy", &["--controller", &proxy_url]);
+    cluster.wait_for_nodes(1);
+    let job = cluster.submit(&["/bin/sh", "-c", "sleep 3; printf correct"]);
+    let before = cluster.wait_for_job(job, "running");
+    connected.send_replace(false);
+    let previous_seen = cluster.json(&["nodes"])[0]["last_seen_at_ms"]
+        .as_u64()
+        .unwrap();
+    let fault_at = Instant::now();
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    cluster.restart();
+    let restored_at = Instant::now();
+    connected.send_replace(true);
+    let recovered_at = wait_until(|| {
+        let worker = cluster.json(&["nodes"]);
+        (worker[0]["last_seen_at_ms"].as_u64().unwrap() > previous_seen).then_some(Instant::now())
+    });
+    let after = cluster.wait_for_job(job, "succeeded");
+    assert_eq!(after["execution_id"], before["execution_id"]);
+    assert_eq!(after["attempt"], 1);
+    assert_eq!(cluster.logs(job).stdout, b"correct");
+    eprintln!(
+        "{{\"scenario\":\"partition_and_controller_crash\",\"injected_ms\":{},\"recovery_ms\":{},\"completion_ms\":{},\"lost_steps\":0,\"succeeded\":1,\"submitted\":1}}",
+        restored_at.duration_since(fault_at).as_millis(),
+        recovered_at.duration_since(restored_at).as_millis(),
+        fault_at.elapsed().as_millis()
+    );
+    proxy.abort();
+}
+
+#[test]
+fn fault_worker_death_resumes_from_an_older_verified_checkpoint() {
+    let mut cluster = Cluster::new();
+    cluster.worker("checkpoint-source");
+    cluster.wait_for_nodes(1);
+    let script = r#"
+      step=0
+      if test "$1" != fresh; then step=$(cat "$1"); fi
+      echo "resumed=$step"
+      while test "$step" -lt 25; do
+        sleep 0.22
+        step=$((step + 1))
+        printf '%d\n' "$step" > restart.tmp
+        mv restart.tmp restart.bin
+      done
+      echo "completed=$step"
+    "#;
+    let resume =
+        serde_json::json!(["/bin/sh", "-c", script, "mesh-checkpoint", "{checkpoint}"]).to_string();
+    let job = cluster.json(&[
+        "submit",
+        "--attempts",
+        "2",
+        "--retry-initial-ms",
+        "100",
+        "--checkpoint",
+        "restart.bin",
+        "--checkpoint-format",
+        "test-v1",
+        "--checkpoint-interval-ms",
+        "100",
+        "--resume-argv",
+        &resume,
+        "--",
+        "/bin/sh",
+        "-c",
+        script,
+        "mesh-checkpoint",
+        "fresh",
+    ])["id"]
+        .as_u64()
+        .unwrap();
+    let key = job.to_string();
+    wait_until(|| {
+        let job = cluster.json(&["inspect", &key]);
+        (job["latest_checkpoint"]["sequence"].as_u64().unwrap_or(0) >= 3).then_some(())
+    });
+    let fault_at = Instant::now();
+    cluster.workers.pop().unwrap().stop();
+    let before = cluster.json(&["inspect", &key]);
+    let checkpoint = &before["latest_checkpoint"]["artifact"];
+    let digest = checkpoint["digest"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
+    let object = cluster
+        .dir
+        .join("mesh-artifacts/objects")
+        .join(&digest[..2])
+        .join(digest);
+    let checkpoint_step = fs::read_to_string(&object)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    let source_work = cluster
+        .dir
+        .join(".mesh-cache")
+        .join(hex::encode(sha2::Sha256::digest(b"checkpoint-source")))
+        .join("work");
+    let last_step = fs::read_dir(source_work)
+        .unwrap()
+        .filter_map(|entry| fs::read_to_string(entry.ok()?.path().join("restart.bin")).ok())
+        .filter_map(|value| value.trim().parse::<u64>().ok())
+        .max()
+        .unwrap()
+        .max(checkpoint_step);
+    fs::write(
+        object,
+        vec![b'x'; checkpoint["size"].as_u64().unwrap() as usize],
+    )
+    .unwrap();
+    cluster.restart();
+    cluster.worker("checkpoint-destination");
+    let resumed_at = wait_until(|| {
+        let job = cluster.json(&["inspect", &key]);
+        (job["attempt"] == 2 && job["state"] == "running").then_some(Instant::now())
+    });
+    let after = cluster.wait_for_job(job, "succeeded");
+    let stdout = String::from_utf8(cluster.logs(job).stdout).unwrap();
+    let resumed = stdout
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("resumed=")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..checkpoint_step).contains(&resumed));
+    assert!(stdout.contains("completed=25"));
+    assert_ne!(after["execution_id"], before["execution_id"]);
+    eprintln!(
+        "{{\"scenario\":\"worker_kill_corrupt_checkpoint\",\"recovery_ms\":{},\"completion_ms\":{},\"lost_steps\":{},\"succeeded\":1,\"submitted\":1}}",
+        resumed_at.duration_since(fault_at).as_millis(),
+        fault_at.elapsed().as_millis(),
+        last_step - resumed
+    );
+}
+
+#[tokio::test]
+async fn fault_replayed_assignment_and_delayed_conflicting_reports_are_fenced() {
+    use mesh_protocol::v1::{worker_service_client::WorkerServiceClient, *};
+    use tonic::{Code, Request};
+
+    fn auth<T>(body: T) -> Request<T> {
+        let mut request = Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {WORKER}").parse().unwrap());
+        request
+    }
+
+    let mut cluster = Cluster::new();
+    let mut client = WorkerServiceClient::connect(cluster.url.clone())
+        .await
+        .unwrap();
+    let credentials = Some(WorkerCredentials {
+        key: vec![4; 32],
+        session: vec![5; 16],
+    });
+    let register = RegisterRequest {
+        credentials: credentials.clone(),
+        name: "fault-probe".into(),
+        capabilities: Some(Capabilities {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            cpu_parallelism: 1,
+            ..Default::default()
+        }),
+        recovery_protocol: 1,
+    };
+    client.register(auth(register.clone())).await.unwrap();
+    let job = cluster.json(&[
+        "submit",
+        "--attempts",
+        "2",
+        "--retry-exit-codes",
+        "42",
+        "--retry-initial-ms",
+        "600",
+        "--",
+        "/bin/true",
+    ])["id"]
+        .as_u64()
+        .unwrap();
+    let acquire = AcquireRequest {
+        credentials: credentials.clone(),
+        multi_slot: true,
+        ..Default::default()
+    };
+    let first = client
+        .acquire(auth(acquire.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .task
+        .unwrap();
+    cluster.restart();
+    let mut client = WorkerServiceClient::connect(cluster.url.clone())
+        .await
+        .unwrap();
+    let replay = client
+        .acquire(auth(acquire.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .task
+        .unwrap();
+    assert_eq!(replay.execution_id, first.execution_id);
+    assert_eq!(replay.attempt, first.attempt);
+    client
+        .heartbeat(auth(HeartbeatRequest {
+            credentials: credentials.clone(),
+            known: vec![Attempt {
+                job_id: job,
+                attempt: first.attempt,
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let mut report = ReportRequest {
+        job_id: job,
+        attempt: first.attempt,
+        credentials: credentials.clone(),
+        execution_id: first.execution_id,
+        logs: Some(JobLogs::default()),
+        result: Some(ResultSummary {
+            exit_code: Some(42),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    client.report(auth(report.clone())).await.unwrap();
+    assert!(
+        client
+            .acquire(auth(acquire.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .task
+            .is_none()
+    );
+    let fault_at = Instant::now();
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let second = client
+        .acquire(auth(acquire.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .task
+        .unwrap();
+    assert_eq!(second.attempt, 2);
+    assert_ne!(second.execution_id, report.execution_id);
+    assert_eq!(second.execution_id.len(), 16);
+    client.report(auth(report.clone())).await.unwrap();
+    report.result.as_mut().unwrap().exit_code = Some(0);
+    assert_eq!(
+        client
+            .report(auth(report.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    report.attempt = 2;
+    assert_eq!(
+        client
+            .report(auth(report.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    report.execution_id = second.execution_id;
+    client.report(auth(report.clone())).await.unwrap();
+    client.report(auth(report.clone())).await.unwrap();
+    report.result.as_mut().unwrap().exit_code = Some(1);
+    assert_eq!(
+        client.report(auth(report)).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(cluster.wait_for_job(job, "succeeded")["attempt"], 2);
+    eprintln!(
+        "{{\"scenario\":\"duplicate_delayed_messages\",\"recovery_ms\":{},\"succeeded\":1,\"submitted\":1}}",
+        fault_at.elapsed().as_millis()
+    );
+}
+
+#[test]
+fn fault_administrative_drain_and_graceful_worker_exit_finish_existing_work() {
+    let mut cluster = Cluster::new();
+    cluster.worker_with_options(
+        "drain",
+        &["--identity", "stable.identity", "--drain-grace-secs", "5"],
+    );
+    cluster.wait_for_nodes(1);
+    let worker = cluster.json(&["nodes"])[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let running = cluster.submit(&["/bin/sh", "-c", "sleep 2"]);
+    cluster.wait_for_job(running, "running");
+    assert_eq!(
+        cluster.json(&["worker", "drain", &worker])["mode"],
+        "draining"
+    );
+    let queued = cluster.submit(&["/usr/bin/true"]);
+    cluster.wait_for_job(running, "succeeded");
+    assert_eq!(
+        cluster.json(&["inspect", &queued.to_string()])["state"],
+        "queued"
+    );
+    cluster.restart();
+    assert_eq!(cluster.json(&["nodes"])[0]["mode"], "draining");
+    assert_eq!(
+        cluster.json(&["worker", "restore", &worker])["mode"],
+        "enabled"
+    );
+    cluster.wait_for_job(queued, "succeeded");
+
+    let last = cluster.submit(&["/bin/sh", "-c", "sleep 2"]);
+    cluster.wait_for_job(last, "running");
+    let pid = cluster.workers[0].0.id() as i32;
+    // SAFETY: pid identifies the live worker started by the harness.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    cluster.wait_for_job(last, "succeeded");
+    cluster.wait_for_nodes(0);
+    assert_eq!(
+        cluster.json(&["worker", "remove", &worker])["mode"],
+        "removed"
+    );
+    cluster.worker_with_options("drain", &["--identity", "stable.identity"]);
+    wait_until(|| cluster.workers.last_mut().unwrap().0.try_wait().unwrap());
+    assert_eq!(cluster.json(&["nodes"])[0]["mode"], "removed");
+    eprintln!("{{\"scenario\":\"drain_restore_and_remove\",\"succeeded\":3,\"submitted\":3}}");
 }

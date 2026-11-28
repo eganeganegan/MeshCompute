@@ -115,6 +115,30 @@ pub struct StagingArea {
     directory: File,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct CheckpointGeneration {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+pub struct CheckpointFile {
+    file: File,
+    generation: CheckpointGeneration,
+}
+
+impl CheckpointFile {
+    pub fn generation(&self) -> CheckpointGeneration {
+        self.generation
+    }
+
+    pub fn snapshot(mut self, store: &Store) -> io::Result<Descriptor> {
+        store.ingest_file(&mut self.file, ArtifactKind::Checkpoint)
+    }
+}
+
 impl StagingArea {
     pub fn create(store: Store, label: &str) -> io::Result<Self> {
         if label.is_empty()
@@ -210,6 +234,28 @@ impl StagingArea {
             io::ErrorKind::InvalidInput,
             "output must be a regular file or directory",
         ))
+    }
+
+    /// Open one immutable generation through a directory-relative descriptor.
+    pub fn open_checkpoint(&self, path: &Path) -> io::Result<CheckpointFile> {
+        validate_relative(path)?;
+        let file = open_relative(&self.directory, path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "checkpoint must be a regular file",
+            ));
+        }
+        require_single_link(&metadata)?;
+        let generation = CheckpointGeneration {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        };
+        Ok(CheckpointFile { file, generation })
     }
 
     fn collect_directory(&self, directory: File, store: &Store) -> io::Result<Descriptor> {

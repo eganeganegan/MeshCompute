@@ -1,6 +1,6 @@
 # 0003. Worker leases, attempt fencing, and native command retries
 
-**Status** Accepted
+**Status** Superseded for recovery-aware workers by [ADR 0007](0007-attempt-recovery-and-application-checkpoints.md)
 
 ## Context
 

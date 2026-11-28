@@ -232,6 +232,10 @@ impl Store {
         fs::create_dir_all(root.join("partial"))?;
         fs::create_dir_all(root.join("work"))?;
         let root = root.canonicalize()?;
+        sync_directory(&root)?;
+        if let Some(parent) = root.parent() {
+            sync_directory(parent)?;
+        }
         let ownership = FileLock::acquire(&root.join(".owner"), libc::LOCK_EX | libc::LOCK_NB)?;
         let store = Self {
             inner: Arc::new(Inner {
@@ -296,6 +300,21 @@ impl Store {
             state.metrics.cache_misses = state.metrics.cache_misses.saturating_add(1);
         }
         result
+    }
+
+    /// Recheck an immutable object's bytes, including objects loaded after restart.
+    pub fn verify(&self, digest: Digest, size: u64) -> io::Result<()> {
+        let _pin = self.pin(digest)?;
+        let (actual, actual_size) = Digest::hash_reader(File::open(self.object_path(digest))?)?;
+        if (actual, actual_size) != (digest, size) {
+            let mut state = self.state();
+            state.metrics.integrity_failures = state.metrics.integrity_failures.saturating_add(1);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact content does not match its digest",
+            ));
+        }
+        Ok(())
     }
 
     pub fn ingest(&self, path: &Path, kind: ArtifactKind) -> io::Result<Descriptor> {
@@ -384,13 +403,17 @@ impl Store {
             });
         }
         let path = self.partial_path(expected.digest);
+        let existed = path.exists();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(path)?;
+            .open(&path)?;
+        if !existed {
+            sync_directory(path.parent().expect("partial directory"))?;
+        }
         let mut offset = file.metadata()?.len();
         if offset > expected.size {
             file.set_len(0)?;
@@ -599,7 +622,11 @@ impl Store {
         self.evict_to_fit(&mut state, descriptor.size)?;
         let object = self.object_path(descriptor.digest);
         let parent = object.parent().expect("object parent");
-        fs::create_dir_all(parent)?;
+        match fs::create_dir(parent) {
+            Ok(()) => sync_directory(parent.parent().expect("object root"))?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
         fs::rename(partial, &object)?;
         state.partial_sizes.remove(&descriptor.digest);
         sync_directory(parent)?;
@@ -866,7 +893,7 @@ impl Iterator for ReadChunks {
         let mut bytes = vec![0; available];
         match self.file.read(&mut bytes) {
             Ok(0) => Some(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+                io::ErrorKind::InvalidData,
                 "artifact ended before its declared size",
             ))),
             Ok(count) => {

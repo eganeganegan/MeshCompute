@@ -8,6 +8,7 @@ service WorkerService {
   rpc Acquire(AcquireRequest) returns (Assignment);
   rpc Report(ReportRequest) returns (Ack);
   rpc Disconnect(DisconnectRequest) returns (Ack);
+  rpc PublishCheckpoint(PublishCheckpointRequest) returns (Ack);
   rpc Probe(ProbeRequest) returns (ProbeResponse);
 }
 
@@ -19,6 +20,7 @@ service OperatorService {
   rpc Logs(JobRequest) returns (JobLogs);
   rpc Cancel(JobRequest) returns (Job);
   rpc ListWorkers(ListWorkersRequest) returns (WorkerList);
+  rpc SetWorkerMode(SetWorkerModeRequest) returns (Worker);
 }
 
 // Large artifact bytes use a separate streaming service so they never pass
@@ -34,6 +36,7 @@ message Ack {}
 message ControllerFeatures {
   uint32 resource_protocol = 1;
   uint32 artifact_protocol = 2;
+  uint32 recovery_protocol = 3;
 }
 message WorkerCredentials {
   // The controller derives the worker ID from the persistent 32-byte secret.
@@ -98,10 +101,13 @@ message RegisterRequest {
   WorkerCredentials credentials = 1;
   string name = 2;
   Capabilities capabilities = 3;
+  uint32 recovery_protocol = 4;
 }
 message HeartbeatRequest {
   WorkerCredentials credentials = 1;
   ArtifactCacheInventory cache = 2;
+  repeated Attempt known = 3;
+  bool draining = 4;
 }
 message AcquireRequest {
   WorkerCredentials credentials = 1;
@@ -116,6 +122,9 @@ message Lease {
   uint32 heartbeat_every_ms = 3;
   bool cancel_requested = 4;
   repeated Attempt cancellations = 5;
+  repeated Attempt active = 6;
+  uint32 recovery_protocol = 7;
+  bool draining = 8;
 }
 message Platform {
   string os = 1;
@@ -132,6 +141,8 @@ message Task {
   repeated ArtifactOutput outputs = 6;
   // Controller-derived unique objects, including directory members, for placement.
   repeated ArtifactDescriptor staging_objects = 7;
+  RetryPolicy retry = 8;
+  CheckpointPolicy checkpoint = 9;
 }
 message SubmitRequest {
   Task task = 1;
@@ -149,6 +160,10 @@ message AssignedTask {
   Reservation reservation = 5;
   repeated ArtifactInput inputs = 6;
   repeated ArtifactOutput outputs = 7;
+  bytes execution_id = 8;
+  CheckpointPolicy checkpoint = 9;
+  repeated Checkpoint checkpoints = 10;
+  uint32 valid_for_ms = 11;
 }
 enum JobState {
   JOB_STATE_UNSPECIFIED = 0;
@@ -165,6 +180,7 @@ message ResultSummary {
   optional int32 signal = 2;
   uint64 duration_ms = 3;
   string error = 4;
+  FailureClass failure = 5;
 }
 message JobLogs {
   bytes stdout = 1;
@@ -181,6 +197,7 @@ message ReportRequest {
   repeated CollectedArtifact outputs = 6;
   ArtifactDescriptor execution_metadata = 7;
   ArtifactDescriptor result_manifest = 8;
+  bytes execution_id = 9;
 }
 message Job {
   uint64 id = 1;
@@ -195,6 +212,10 @@ message Job {
   repeated CollectedArtifact outputs = 10;
   ArtifactDescriptor execution_metadata = 11;
   ArtifactDescriptor result_manifest = 12;
+  bytes execution_id = 13;
+  uint64 retry_at_ms = 14;
+  FailureClass last_failure = 15;
+  Checkpoint latest_checkpoint = 16;
 }
 message JobRequest { uint64 job_id = 1; }
 message ListJobsRequest {
@@ -212,6 +233,9 @@ message Worker {
   Capabilities capabilities = 3;
   bool online = 4;
   uint64 last_seen_at_ms = 5;
+  WorkerHealth health = 6;
+  WorkerMode mode = 7;
+  uint32 active_attempts = 8;
 }
 message WorkerList { repeated Worker workers = 1; }
 
@@ -292,4 +316,62 @@ message ArtifactCacheInventory {
 message ControllerError {
   int32 grpc_code = 1;
   string message = 2;
+}
+
+enum FailureClass {
+  FAILURE_CLASS_UNSPECIFIED = 0;
+  FAILURE_CLASS_LEASE_LOST = 1;
+  FAILURE_CLASS_APPLICATION_EXIT = 2;
+  FAILURE_CLASS_WORKER_ERROR = 3;
+  FAILURE_CLASS_TRANSFER = 4;
+  FAILURE_CLASS_INTEGRITY = 5;
+  FAILURE_CLASS_CANCELLED = 6;
+  FAILURE_CLASS_INTERRUPTED = 7;
+}
+
+message RetryPolicy {
+  uint32 initial_backoff_ms = 1;
+  uint32 max_backoff_ms = 2;
+  bool retry_worker_errors = 3;
+  repeated int32 retry_exit_codes = 4;
+}
+
+message CheckpointPolicy {
+  string path = 1;
+  uint32 interval_ms = 2;
+  repeated string resume_argv = 3;
+  // Application-defined format and version identifier, stable across attempts.
+  string format = 4;
+  bool portable = 5;
+}
+message Checkpoint {
+  ArtifactDescriptor artifact = 1;
+  uint32 attempt = 2;
+  uint64 sequence = 3;
+  uint64 published_at_ms = 4;
+}
+message PublishCheckpointRequest {
+  WorkerCredentials credentials = 1;
+  uint64 job_id = 2;
+  uint32 attempt = 3;
+  bytes execution_id = 4;
+  uint64 sequence = 5;
+  ArtifactDescriptor artifact = 6;
+}
+
+enum WorkerHealth {
+  WORKER_HEALTH_UNSPECIFIED = 0;
+  WORKER_HEALTH_HEALTHY = 1;
+  WORKER_HEALTH_SUSPECT = 2;
+  WORKER_HEALTH_OFFLINE = 3;
+}
+enum WorkerMode {
+  WORKER_MODE_UNSPECIFIED = 0;
+  WORKER_MODE_ENABLED = 1;
+  WORKER_MODE_DRAINING = 2;
+  WORKER_MODE_REMOVED = 3;
+}
+message SetWorkerModeRequest {
+  string worker_id = 1;
+  WorkerMode mode = 2;
 }
