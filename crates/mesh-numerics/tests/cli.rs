@@ -102,3 +102,43 @@ fn usage_errors_fail_and_help_succeeds() {
             .success()
     );
 }
+
+#[test]
+fn serial_solver_reports_stored_iterate_true_residual() {
+    use mesh_numerics::{
+        Precision, serial,
+        workload::{Case, DenseInput},
+    };
+    for operation in ["cg", "jacobi"] {
+        for precision in ["f32", "mixed"] {
+            let case: Case = serde_json::from_value(json!({"operation":operation,"size":9,"precision":precision,"solver":{"rtol":1e-10,"max_iterations":40}})).unwrap();
+            let (x, details) = DenseInput::prepare(&case).run(&case).unwrap();
+            let p = case.precision;
+            let a: Vec<_> = (0usize..81)
+                .map(|i| {
+                    let (r, c) = (i / 9, i % 9);
+                    p.store(if r == c {
+                        4.0 + (r % 7) as f64 * 0.01
+                    } else if r.abs_diff(c) == 1 {
+                        -1.0
+                    } else {
+                        0.0
+                    })
+                })
+                .collect();
+            let b: Vec<_> = (0..9)
+                .map(|i| p.store(((i * 11 + 3) % 97) as f64 / 97.0 - 0.5))
+                .collect();
+            let ax = serial::matvec(&a, &x, 9, Precision::F64).unwrap();
+            let residual: Vec<_> = b.iter().zip(ax).map(|(b, a)| b - a).collect();
+            let norm = serial::dot(&residual, &residual, Precision::F64)
+                .unwrap()
+                .sqrt();
+            let history = details["residual_norms"].as_array().unwrap();
+            assert!((norm - history.last().unwrap().as_f64().unwrap()).abs() < 1e-15);
+            if details["status"] == "converged" {
+                assert!(norm <= 1e-10 * serial::dot(&b, &b, Precision::F64).unwrap().sqrt());
+            }
+        }
+    }
+}

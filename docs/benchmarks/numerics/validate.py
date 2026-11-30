@@ -5,10 +5,12 @@ for _name in ["OPENBLAS_NUM_THREADS","OMP_NUM_THREADS","MKL_NUM_THREADS","VECLIB
     os.environ[_name]="1"
 import argparse
 import json
+import hashlib
 import math
 from pathlib import Path
 import platform
 import time
+import warnings
 import numpy as np
 import scipy
 from scipy.sparse.linalg import cg
@@ -134,12 +136,19 @@ def validate_report(report,keep_values=False):
         from threadpoolctl import threadpool_info
         reference_environment["threadpools"]=threadpool_info()
     except ImportError:reference_environment["threadpools"]="threadpoolctl unavailable; environment limits recorded"
+    reference_environment["validator_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    reference_environment["numpy_build"] = np.__config__.show(mode="dicts")
     report["reference_environment"]=reference_environment
+    report["reference_warnings"] = []
     report["reference_timing_comparable"] = platform.node() in report["environment"]["uname"]
     for trial in report["trials"]:
-        for record in trial["records"]:validate_record(record,keep_values=keep_values)
-        for record in trial.get("serial",[]):validate_record(record,measure=False,keep_values=keep_values)
-        for record in trial.get("mpi",[]):validate_record(record,measure=False,keep_values=keep_values)
+        for kind, records in [("distributed", trial["records"]), ("serial", trial.get("serial", [])), ("mpi", trial.get("mpi", []))]:
+            for record in records:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", RuntimeWarning)
+                    validate_record(record, measure=kind=="distributed", keep_values=keep_values)
+                if caught:
+                    report["reference_warnings"].append({"mode": kind, "ranks": record.get("ranks"), "case": record["case"], "messages": sorted({str(w.message) for w in caught})})
     return report
 
 if __name__=="__main__":

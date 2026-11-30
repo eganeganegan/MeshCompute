@@ -15,7 +15,7 @@ Use a committed clean checkout and record source revision, `uname -a`, `rustc -V
 experiment at a time without other benchmark load. Preserve raw samples, capacity
 provenance and rank hardware records. Do not present loopback as physical-network
 bandwidth. Python 3, OpenSSL and SSH/SCP support the launchers; reference validation
-requires NumPy/SciPy. MPI and CBLAS are optional independent benchmarks.
+requires NumPy 2.x and SciPy with the CG rtol API. MPI and CBLAS are optional independent benchmarks.
 
 ```sh
 cargo build --locked --release -p mesh-numerics
@@ -78,7 +78,7 @@ python3 docs/benchmarks/numerics/validate.py /tmp/numerics-mpi-raw.json \
 
 Timings from a different reference host are explicitly marked incomparable and
 are excluded from speedup calculations. Validation covers every emitted value,
-absolute/relative error, exact histogram and Monte Carlo counts, and f64 true
+absolute/relative error, reference backend/build metadata and captured runtime warnings, exact histogram and Monte Carlo counts, and f64 true
 solver residuals. SciPy CG / NumPy solve supply trusted solutions and recorded
 reference convergence histories. Block-Jacobi reference timing uses conventional
 single-node sweeps; its path can differ from frozen-remote distributed sweeps.

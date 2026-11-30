@@ -527,12 +527,12 @@ fn serial_solver(
 ) -> Result<(Vec<f64>, Vec<f64>, SolverStatus)> {
     let n = b.len();
     let mut x = vec![0.0; n];
-    let normb = serial::dot(b, b, p)?.sqrt();
+    let normb = serial::dot(b, b, Precision::F64)?.sqrt();
     let tolerance = config.atol.max(config.rtol * normb);
     let mut r = b.to_vec();
     let mut direction = r.clone();
     let mut rr = serial::dot(&r, &r, p)?;
-    let mut trace = vec![rr.sqrt()];
+    let mut trace = vec![normb];
     let mut status = SolverStatus::IterationLimit;
     for iteration in 0..config.max_iterations {
         if *trace.last().unwrap() <= tolerance {
@@ -551,23 +551,22 @@ fn serial_solver(
                 x[i] = p.store(p.add(x[i], p.mul(alpha, direction[i])));
                 r[i] = p.store(p.add(r[i], -p.mul(alpha, ad[i])));
             }
-            let ax = serial::matvec(a, &x, n, p)?;
-            let true_r: Vec<_> = b
-                .iter()
-                .zip(ax)
-                .map(|(&b, a)| p.store(p.add(b, -a)))
-                .collect();
-            let true_norm = serial::dot(&true_r, &true_r, p)?.sqrt();
+            let ax = serial::matvec(a, &x, n, Precision::F64)?;
+            let true_r: Vec<_> = b.iter().zip(ax).map(|(&b, a)| b - a).collect();
+            let true_norm = serial::dot(&true_r, &true_r, Precision::F64)?.sqrt();
             trace.push(true_norm);
-            let replacement = true_norm <= tolerance
-                || (config.residual_replacement > 0
-                    && (iteration + 1) % config.residual_replacement == 0);
+            if true_norm <= tolerance {
+                status = SolverStatus::Converged;
+                break;
+            }
+            let replacement = config.residual_replacement > 0
+                && (iteration + 1) % config.residual_replacement == 0;
             if replacement {
-                r = true_r;
+                r = true_r.into_iter().map(|v| p.store(v)).collect();
             }
             let next = serial::dot(&r, &r, p)?;
-            if next.sqrt() <= tolerance {
-                status = SolverStatus::Converged;
+            if rr == 0.0 || next == 0.0 {
+                status = SolverStatus::Stagnated;
                 break;
             }
             let beta = p.div(next, rr);
@@ -594,9 +593,9 @@ fn serial_solver(
                 }
                 x = next;
             }
-            let ax = serial::matvec(a, &x, n, p)?;
-            let r: Vec<_> = b.iter().zip(ax).map(|(&b, a)| p.add(b, -a)).collect();
-            trace.push(serial::dot(&r, &r, p)?.sqrt());
+            let ax = serial::matvec(a, &x, n, Precision::F64)?;
+            let r: Vec<_> = b.iter().zip(ax).map(|(&b, a)| b - a).collect();
+            trace.push(serial::dot(&r, &r, Precision::F64)?.sqrt());
         }
     }
     if *trace.last().unwrap() <= tolerance {
