@@ -1,7 +1,10 @@
 use mesh_collective::*;
 use std::{
     net::TcpListener,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -250,11 +253,16 @@ async fn asynchronous_tag_and_context_matching_and_large_duplex() {
 async fn mismatched_operations_and_layouts_abort_every_rank() {
     for layout_mismatch in [false, true] {
         let manifest = fixture(3);
+        let admitted = Arc::new(tokio::sync::Barrier::new(3));
         let mut tasks = vec![];
         for rank in 0..3 {
             let manifest = manifest.clone();
+            let admitted = admitted.clone();
             tasks.push(tokio::spawn(async move {
                 let group = join(manifest, rank).await;
+                // Inject failure only after every caller has returned from join.
+                // A group abort can legitimately fail a still-pending admission.
+                admitted.wait().await;
                 let op = if rank == 1 && !layout_mismatch {
                     Operation::Broadcast {
                         root: 0,
