@@ -4,6 +4,10 @@
 
 ### Added
 
+- Fixed worker groups, explicit rank/session admission, isolated communicators, asynchronous tagged point to point messages, finite deadlines, cancellation and group-wide failure termination.
+- Separate mutually authenticated TLS control and direct peer bulk planes, portable dense integer/floating tensors with explicit endianness, all eight CPU collectives, tree/ring/recursive doubling/domain hierarchy algorithms, and optional copied Metal private-memory staging.
+- Multi-process correctness/failure tests and reproducible latency, bandwidth, scaling, serialization, staging and Open MPI comparison harnesses, including mixed ARM64/x86-64 LAN verification.
+
 - Unprivileged, versioned CPU/GPU utilization, frequency, thermal, battery, source, power-domain and memory-pressure telemetry with explicit measured/estimated/unavailable provenance and uncertainty.
 - Opt-in live completion-time, energy, balanced, battery-preservation and thermal-avoidance scheduling with CPU reserves, battery/GPU protections, thermal cooldown, sustained execution adaptation, stable placement and adaptive assignment batch limits.
 - Controlled energy/thermal collection and trace-replay benchmarks covering cold/sustained throughput, degradation, instrumented energy, responsiveness proxies and scheduling stability without fabricating missing energy measurements.

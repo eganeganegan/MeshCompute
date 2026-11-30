@@ -892,8 +892,7 @@ impl Cluster {
         serde_json::from_slice(&self.exec(args).stdout).unwrap()
     }
 
-    fn poll_job(&self, id: &str) -> Option<Value> {
-        let args = ["inspect", id];
+    fn poll_json(&self, args: &[&str]) -> Option<Value> {
         let output = self.command().args(args).output().unwrap();
         // A slow controller may miss one RPC deadline during recovery. The
         // outer wait bounds retries, and other errors still fail the test.
@@ -904,8 +903,12 @@ impl Cluster {
         {
             return None;
         }
-        Self::assert_success(&args, &output);
+        Self::assert_success(args, &output);
         Some(serde_json::from_slice(&output.stdout).unwrap())
+    }
+
+    fn poll_job(&self, id: &str) -> Option<Value> {
+        self.poll_json(&["inspect", id])
     }
 
     fn submit(&self, argv: &[&str]) -> u64 {
@@ -920,7 +923,7 @@ impl Cluster {
 
     fn wait_for_nodes(&self, count: usize) {
         wait_until(|| {
-            let nodes = self.json(&["nodes"]);
+            let nodes = self.poll_json(&["nodes"])?;
             let online = nodes
                 .as_array()
                 .unwrap()
@@ -986,6 +989,41 @@ fn wait_until<T>(mut poll: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+#[test]
+fn readiness_polling_retries_deadlines_and_rejects_other_errors() {
+    let cluster = Cluster::new();
+    let pid = cluster
+        .controller
+        .as_ref()
+        .unwrap()
+        .0
+        .id()
+        .try_into()
+        .unwrap();
+    // SAFETY: pid identifies the live controller owned by this harness.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let mut status = 0;
+    // SAFETY: status is a valid output pointer; WUNTRACED observes this child's
+    // stop without reaping it, so Process still owns its eventual termination.
+    assert_eq!(
+        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+        pid
+    );
+    assert!(libc::WIFSTOPPED(status));
+    let pending = cluster.poll_json(&["nodes"]);
+    // SAFETY: the same owned controller is stopped and has not been reaped.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    assert!(
+        pending.is_none(),
+        "a transient RPC deadline must remain retryable"
+    );
+    cluster.wait_for_nodes(0);
+    assert!(
+        std::panic::catch_unwind(|| cluster.poll_json(&["unknown-readiness-command"])).is_err(),
+        "non-deadline command failures must still fail readiness polling"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fault_network_partition_and_controller_crash_preserve_a_live_attempt() {
     use tokio::{
@@ -1022,7 +1060,7 @@ async fn fault_network_partition_and_controller_crash_preserve_a_live_attempt() 
     let job = cluster.submit(&["/bin/sh", "-c", "sleep 3; printf correct"]);
     let before = cluster.wait_for_job(job, "running");
     connected.send_replace(false);
-    let previous_seen = cluster.json(&["nodes"])[0]["last_seen_at_ms"]
+    let previous_seen = wait_until(|| cluster.poll_json(&["nodes"]))[0]["last_seen_at_ms"]
         .as_u64()
         .unwrap();
     let fault_at = Instant::now();
@@ -1031,7 +1069,7 @@ async fn fault_network_partition_and_controller_crash_preserve_a_live_attempt() 
     let restored_at = Instant::now();
     connected.send_replace(true);
     let recovered_at = wait_until(|| {
-        let worker = cluster.json(&["nodes"]);
+        let worker = cluster.poll_json(&["nodes"])?;
         (worker[0]["last_seen_at_ms"].as_u64().unwrap() > previous_seen).then_some(Instant::now())
     });
     let after = cluster.wait_for_job(job, "succeeded");

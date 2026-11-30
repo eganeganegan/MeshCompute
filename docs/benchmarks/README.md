@@ -125,3 +125,7 @@ cargo build --locked --release -p mesh-workflow
 Retain the JSON, source revision, compiler, OS, CPU, memory, power mode, task and edge counts, graph width, and exact command. The benchmark uses layered synthetic DAGs, reports validation/expansion time and dependency-ready discovery time, and performs no process or artifact I/O. It therefore measures engine overhead rather than end-to-end workload throughput.
 
 See [energy, thermal and responsiveness evaluation](energy-thermal.md) for controlled hardware trials, instrument coverage and uncertainty, energy-domain integration, and deterministic comparisons against performance-only scheduling.
+
+## Collective communication
+
+See the [collective benchmark and validation guide](collectives/README.md) for CPU algorithms, Open MPI comparisons, Metal staging, failure checks and mixed ARM64/x86-64 TLS LAN runs.

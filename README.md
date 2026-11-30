@@ -88,6 +88,26 @@ cargo run --locked --release -p mesh-backend --features metal \
 
 See the [execution backend guide](docs/design/execution-backends.md) for the backend ABI, portable host restrictions, memory ownership, synchronization, numerical contracts, and extension process.
 
+## Collective communication
+
+`mesh-collective` provides fixed worker groups, ranked communicators, asynchronous
+tagged messages and eight CPU collectives over separate TCP/TLS control and peer
+data planes. It includes tree, ring, recursive doubling and domain hierarchy
+algorithms, portable tensors, bounded failure termination and optional Metal staging.
+
+```sh
+cargo test --locked -p mesh-collective
+cargo build --locked --release -p mesh-collective
+python3 docs/benchmarks/collectives/run.py --binary target/release/mesh-collective \
+  --ranks 2 4 --elements 1 128 8192 131072 --iterations 20 --warmup 5 \
+  --power-state ac-default --output /tmp/mesh-collectives.json
+```
+
+See the [communication contract](docs/design/collectives.md) for launching native
+workers, membership and numerical behavior, and the
+[benchmark guide](docs/benchmarks/collectives/README.md) for MPI comparisons and
+mixed ARM64/x86-64 TLS LAN verification. The [measured results](docs/benchmarks/collectives/RESULTS.md) include raw samples and validation records.
+
 ## Development
 
 ```sh
