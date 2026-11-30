@@ -1,13 +1,25 @@
 //! Deterministic scheduling policies independent of controller orchestration.
 
 mod array;
+mod evaluation;
 mod implementation;
+mod performance;
 mod policy;
 mod simulator;
 
 pub use array::{ArrayItem, ArrayProgress, LazyTaskArray};
+pub use evaluation::{
+    EVALUATION_DATASET_SCHEMA_VERSION, EvaluationDataset, EvaluationMetrics, EvaluationPolicy,
+    EvaluationReport, evaluate_dataset,
+};
 pub use implementation::{
     Implementation, ImplementationSelection, ImplementationWorker, select_implementation,
+};
+pub use performance::{
+    ExplorationConfig, HardwareFingerprint, ModelConfig, OnlinePerformanceModel, OnlineSelector,
+    PERFORMANCE_RECORD_SCHEMA_VERSION, PerformanceCandidate, PerformanceRecord,
+    PerformanceSelection, PowerState, PredictionMethod, PredictionQuery, RuntimePrediction,
+    ThermalState,
 };
 pub use policy::{
     Algorithm, DataLocality, DependencyMap, ExecutionHistory, Locality, PendingTask,

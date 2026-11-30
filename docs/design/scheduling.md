@@ -48,6 +48,10 @@ This bounds controller queue growth and supports partial result collection. The 
 
 Workers can register or expire while work is queued. Unstarted tasks have no worker ownership and can be selected by any later compatible worker. Running native processes remain attached to their leased worker; expiry follows the existing retry/fencing rules and never assumes process migration. The simulator models worker join, leave, recovery, and redistribution at topology events.
 
+## Online performance prediction
+
+For workload-aware worker/backend selection, use the versioned observation, model, and bounded-exploration APIs described in [online computational performance modeling](performance-modeling.md). The legacy `ExecutionHistory` mean remains part of deterministic policy snapshots for compatibility. New integrations should use `OnlinePerformanceModel` when input shape, backend, live utilization, and uncertainty are available.
+
 ## Discrete-event simulator
 
 The built-in standard workload uses a seeded integer generator, burst arrivals, heterogeneous CPU/GPU capacities and performance, input locality, network transfer delay, reliability failures, retry recovery, resource contention, and configured scheduling overhead. Event time advances to arrivals, completions, worker topology changes, or recovery.

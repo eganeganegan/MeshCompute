@@ -4,6 +4,10 @@
 
 ### Added
 
+- Versioned computational performance observations covering task shape, artifacts, hardware, backend, allocations, queue/staging/execution/output timing, memory, thermal, power, and utilization telemetry.
+- Lightweight online calibration, historical-average, EWMA, input-size, hardware-feature, and uncertainty-aware predictors with drift adaptation and bounded exploration of unfamiliar worker/backend combinations.
+- Leakage-resistant predictive scheduling evaluation against FIFO, weighted round-robin, least-loaded, and oracle policies, including synthetic cold-start/drift workloads and a real Apple M4 loopback dataset fixture.
+
 - Backend ABI v1 with capability discovery, compatibility, resource estimation, artifact preparation, execution, cancellation, result collection, and performance reports, kept separate from controller orchestration and scheduling policy.
 - Strict macOS ARM64 and Linux ARM64/x86-64 native binary validation, digest-pinned Linux container execution with explicit mounts and no implicit Metal access, and a bounded no-import Wasmtime portable ABI.
 - An opt-in executable Metal backend, independently gated CUDA/HIP/OpenCL extension points, exact-contract multi-implementation scheduling, and CPU/Metal reference implementations for vector addition, reduction, matrix multiplication, Monte Carlo integration, and N-body forces.
