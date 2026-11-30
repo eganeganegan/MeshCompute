@@ -150,6 +150,7 @@ mixed-OS MPI is not installed/configured here.
 
 ## Recorded validation
 
-Results and exact source/environment records are added after executing the above
-commands. No speedup or bandwidth claim follows from correctness tests or harness
-availability alone.
+See the [November 30, 2026 validation and measurement report](RESULTS.md) for
+actual macOS/Mint checks, algorithm/size/scaling results, Open MPI comparisons,
+real Metal staging and mixed ARM64/x86-64 TLS measurements. Compressed raw JSON
+and validation logs accompany that report.

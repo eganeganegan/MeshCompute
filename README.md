@@ -106,7 +106,7 @@ python3 docs/benchmarks/collectives/run.py --binary target/release/mesh-collecti
 See the [communication contract](docs/design/collectives.md) for launching native
 workers, membership and numerical behavior, and the
 [benchmark guide](docs/benchmarks/collectives/README.md) for MPI comparisons and
-mixed ARM64/x86-64 TLS LAN verification.
+mixed ARM64/x86-64 TLS LAN verification. The [measured results](docs/benchmarks/collectives/RESULTS.md) include raw samples and validation records.
 
 ## Development
 

@@ -45,6 +45,20 @@ rejected; collectives handle local contributions directly.
 
 ## Separate control and bulk planes
 
+```mermaid
+flowchart LR
+    Launcher["Launcher: fixed manifest and credentials"] --> A
+    Launcher --> B
+    subgraph RankZero["Rank-zero process"]
+        A["Computational rank 0"]
+        C["Dedicated group control service"]
+    end
+    B["Computational rank 1"]
+    A -->|"Admission, agreement, abort"| C
+    B -->|"Admission, agreement, abort via TLS"| C
+    A <-->|"Bulk tensors over direct peer TLS"| B
+```
+
 The dedicated control connection carries only group admission, operation
 agreement, completion, close and abort. Rank zero checks that every rank enters
 the same context, operation, root, algorithm, reduction and tensor layout at each
@@ -73,7 +87,8 @@ before allocating frames, and at most 256 unmatched messages. Excess unmatched
 messages abort instead of accumulating without limit. Full mailboxes exert TCP
 backpressure; a deadline breaks dependency cycles. Received tensors, collective
 intermediates, caller buffers and concurrent outbound encodings require additional
-memory; the inbound budget is not a whole-process memory limit. Aggregate contributions (P blocks) for scatter, gather, all-gather, all-to-all,
+memory; the inbound budget is not a whole-process memory limit. Aggregate
+contributions (P blocks) for scatter, gather, all-gather, all-to-all,
 reduce and all-reduce are limited to 64 MiB. Reduction inputs therefore have a
 64 MiB/P per-rank bound, keeping out-of-order contribution frames below the
 inbound budget even when a rank waits for a particular source. Broadcast has a
@@ -98,7 +113,10 @@ Host memory is a validated owned `Tensor`. Accelerator memory stays in an owned
 `DeviceStaging` adapter. Its download must wait for producer work and return host
 tensor bytes; upload must finish before returning. `all_reduce_device` stages on
 Tokio's blocking pool, performs a host collective, then uploads the result.
-Backend failures abort the group. A timed-out blocking GPU command can continue
+Backend failures abort the group. Device upload follows host collective
+completion; an upload failure aborts subsequent work and does not revoke an
+already returned host result. Applications needing confirmation after uploads
+must finish with a barrier or close on every rank. A timed-out blocking GPU command can continue
 in the background; its result is discarded and the group cannot be reused.
 
 The optional macOS `metal` feature probes a real device and implements private
@@ -132,9 +150,10 @@ There is no infinite healthy wait inside a public communication operation.
 
 Abort is fail-stop for the whole epoch. Results from an incomplete collective
 must be discarded. There is no automatic retry, shrinking membership, replay,
-partial success, or transparent reduction recomputation. The application restarts
-all ranks from a consistent checkpoint under a new manifest epoch. Rank-zero
-failure loses the ephemeral group control service; it never changes the durable
+partial rank-set reduction, or transparent reduction recomputation. The application restarts
+all ranks from a consistent checkpoint under a new manifest epoch. Independent
+per-rank task retries must not be used as collective recovery; a launcher must
+re-create the whole group. Rank-zero failure loses the ephemeral group control service; it never changes the durable
 independent-task controller's state. Dropping the final local group handle aborts;
 call `WorkerGroup::close` on **every** rank for graceful collective shutdown.
 
