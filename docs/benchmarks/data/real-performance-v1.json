@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "name": "apple-m4-loopback-shared-artifact-2026-11-28",
+  "source": "Measured Apple M4 loopback repeated 64 MiB dataset reported in docs/benchmarks/README.md; raw and RLE trials were separate sequential runs",
+  "training_operation_count": 3,
+  "change_after_evaluation_operation": null,
+  "records": [
+    {
+      "schema_version": 1, "operation_id": "loopback-1", "observed_at_ms": 0,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 67108864, "output_bytes": 522, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "raw-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 1258, "execution_ms": 1670, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-1", "observed_at_ms": 0,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 3840, "output_bytes": 1512, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "rle-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 1248, "execution_ms": 1654, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-2", "observed_at_ms": 10000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 484, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "raw-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 150, "execution_ms": 1339, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-2", "observed_at_ms": 10000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 1401, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "rle-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 149, "execution_ms": 1375, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-3", "observed_at_ms": 20000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 484, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "raw-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 149, "execution_ms": 1341, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-3", "observed_at_ms": 20000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 1398, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "rle-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 151, "execution_ms": 1310, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-4", "observed_at_ms": 30000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 484, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "raw-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 149, "execution_ms": 1339, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-4", "observed_at_ms": 30000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 1389, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "rle-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 149, "execution_ms": 1393, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-5", "observed_at_ms": 40000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 484, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "raw-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 150, "execution_ms": 1356, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    },
+    {
+      "schema_version": 1, "operation_id": "loopback-5", "observed_at_ms": 40000,
+      "task_family": "shared-artifact-checksum", "input_dimensions": [67108864], "input_artifact_sizes": [67108864], "input_bytes_transferred": 0, "output_bytes": 1401, "calibration_baseline_ms": 1500,
+      "worker_id": "apple-m4", "hardware": {"id": "apple-m4-24gb", "architecture": "aarch64", "cpu_cores": 10, "memory_bytes": 25769803776, "accelerator": null, "calibration_milli": 1000},
+      "backend": "rle-transfer", "allocated_resources": {"cpu": 1, "memory_bytes": 134217728, "gpus": 0, "gpu_memory_bytes": 0},
+      "queue_delay_ms": 0, "data_staging_ms": 150, "execution_ms": 1310, "output_transfer_ms": 0, "peak_memory_bytes": null, "thermal_state": null, "power_state": "ac", "utilization_milli": null, "succeeded": true
+    }
+  ]
+}

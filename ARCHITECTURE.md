@@ -8,7 +8,7 @@
 | `mesh-artifact` | Streaming SHA-256 artifact stores, bounded caches, manifests, and safe task staging. |
 | `mesh-backend` | Versioned native, container, portable Wasmtime, and feature-gated accelerator execution backends plus reference numerical workloads. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
-| `mesh-scheduler` | Deterministic heterogeneous scheduling policies, lazy job arrays, and a discrete-event simulator. |
+| `mesh-scheduler` | Deterministic heterogeneous scheduling policies, online performance prediction, controlled exploration, lazy job arrays, and simulation/evaluation. |
 | `mesh-workflow` | Versioned DAG specifications, expansion, durable native execution, provenance, recovery, and opt-in caching. |
 | `mesh-hardware` | Probe platform, CPU, memory, accelerators, executables, network, power, and thermal state. Run local calibration. |
 | `mesh-worker` | Expose local discovery as a versioned JSON record through `mesh-worker inspect`. |
@@ -50,3 +50,4 @@ Start with independent batch tasks. Measure dispatch latency, throughput, contro
 
 See the [ADRs](docs/adr/README.md) and [benchmark plan](docs/benchmarks/README.md).
 The [scheduling design](docs/design/scheduling.md) defines policy inputs, mathematical assumptions, array bounds, and simulator metrics.
+The [performance-modeling design](docs/design/performance-modeling.md) defines versioned observations, online model fallbacks, uncertainty, exploration, and leakage-resistant evaluation.

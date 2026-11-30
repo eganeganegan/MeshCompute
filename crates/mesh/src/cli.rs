@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
+    env, fs,
     io::Write,
     path::{Path, PathBuf},
     time::Duration,
@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use mesh_artifact::{ArtifactKind as StoredKind, Compression as StoredCompression, Digest};
 use mesh_protocol::v1::{operator_service_client::OperatorServiceClient, *};
-use mesh_scheduler::{Algorithm, ArrayItem, LazyTaskArray, SimulationConfig, Workload, simulate};
+use mesh_scheduler::{
+    Algorithm, ArrayItem, EvaluationDataset, LazyTaskArray, SimulationConfig, Workload,
+    evaluate_dataset, simulate,
+};
 use serde_json::{Value, json};
 use tonic::Code;
 
@@ -49,6 +52,7 @@ const HELP: &str = "Usage:
   mesh artifact inventory
   mesh scheduler simulate [--policy NAME] [--seed N] [--workload-seed N] [--tasks N]
   mesh scheduler compare [--seed N] [--workload-seed N] [--tasks N]
+  mesh scheduler evaluate [--dataset synthetic|PATH] [--workload-seed N] [--tasks N]
 
 Operator commands also accept --controller URL and --ca PEM. They default to
 MESH_CONTROLLER and MESH_CA. Set MESH_OPERATOR_TOKEN for operator commands
@@ -333,10 +337,10 @@ fn artifact_json(descriptor: &ArtifactDescriptor) -> Value {
 fn scheduler(mut args: std::vec::IntoIter<String>) -> Result<()> {
     let command = args
         .next()
-        .context("expected scheduler simulate or compare")?;
+        .context("expected scheduler simulate, compare, or evaluate")?;
     ensure!(
-        matches!(command.as_str(), "simulate" | "compare"),
-        "expected scheduler simulate or compare"
+        matches!(command.as_str(), "simulate" | "compare" | "evaluate"),
+        "expected scheduler simulate, compare, or evaluate"
     );
     let mut options = Options::parse(args, false)?;
     let seed = options.number("--seed", 7u64)?;
@@ -347,7 +351,31 @@ fn scheduler(mut args: std::vec::IntoIter<String>) -> Result<()> {
         "--tasks must be between 1 and 1000000"
     );
     let selected = options.take("--policy");
+    let dataset_path = options.take("--dataset");
     options.done()?;
+    if command == "evaluate" {
+        ensure!(
+            selected.is_none(),
+            "--policy is not used by scheduler evaluate"
+        );
+        let dataset = match dataset_path.as_deref().unwrap_or("synthetic") {
+            "synthetic" => EvaluationDataset::synthetic(workload_seed, task_count),
+            path => serde_json::from_slice(
+                &fs::read(path)
+                    .with_context(|| format!("reading performance evaluation dataset {path:?}"))?,
+            )
+            .with_context(|| format!("decoding performance evaluation dataset {path:?}"))?,
+        };
+        let reports = evaluate_dataset(&dataset).map_err(anyhow::Error::msg)?;
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &reports)?;
+        stdout.write_all(b"\n")?;
+        return Ok(());
+    }
+    ensure!(
+        dataset_path.is_none(),
+        "--dataset is only used by scheduler evaluate"
+    );
     let workload = Workload::standard(workload_seed, task_count);
     let config = SimulationConfig {
         seed,

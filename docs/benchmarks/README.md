@@ -90,6 +90,24 @@ cargo build --locked --release -p mesh
 
 Retain the JSON, source revision, Rust version, seeds, task count, and scheduling model version. The report includes makespan, CPU utilization, Jain fairness, throughput, starvation, mean wait, failures, and simulated scheduling overhead. These deterministic model results are regression data, not measurements of controller or worker throughput.
 
+### Online prediction evaluation
+
+Compare predictive scheduling with FIFO, weighted round-robin, least-loaded, and oracle scheduling over disjoint chronological training and evaluation operations:
+
+```sh
+cargo build --locked --release -p mesh
+./target/release/mesh scheduler evaluate \
+  --dataset synthetic --workload-seed 7 --tasks 10000 \
+  > /tmp/mesh-prediction-synthetic.json
+./target/release/mesh scheduler evaluate \
+  --dataset docs/benchmarks/data/real-performance-v1.json \
+  > /tmp/mesh-prediction-real.json
+```
+
+Retain the dataset schema version, source revision, compiler, OS, CPU, power mode, command, and output. The synthetic data includes a cold-start worker and a sustained performance change. The real schema-v1 fixture transcribes the five Apple M4 loopback shared-artifact observations above for raw and RLE transfer. Those modes were measured in separate trials, and the two-operation evaluation partition is useful for schema and regression coverage only; it is too small for a general scheduling-performance claim.
+
+The evaluator reports absolute and percentage prediction error, makespan, aggregate and per-worker utilization, cold-start error, post-change adaptation error, exploration count, and measured scheduling overhead. It trains only on the declared leading operation partition. During evaluation it exposes only the chosen alternative and only after completion; oracle outcomes are never fed to the predictive policy.
+
 Run the [fault injection harness](../design/fault-tolerance.md#validation-and-measurement) to measure recovery latency, lost application steps, and completion rates for controlled failures.
 
 ## Workflow DAG overhead
