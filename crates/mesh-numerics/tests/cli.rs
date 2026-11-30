@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{
     net::TcpListener,
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 struct Children(Vec<Child>);
@@ -37,8 +37,8 @@ fn numerical_native_process_entrypoint() {
             .env("MESH_GROUP_TOKEN", "d".repeat(64))
             .env("MESH_NUMERICS_TIMEOUT_MS", "5000")
             .env("MESH_NUMERICS_MEMORY", "host")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(std::fs::File::create(dir.path().join(format!("rank-{rank}.stdout"))).unwrap())
+            .stderr(std::fs::File::create(dir.path().join(format!("rank-{rank}.stderr"))).unwrap());
         for variable in [
             "MESH_COLLECTIVE_CA",
             "MESH_COLLECTIVE_CERT",
@@ -64,8 +64,7 @@ fn numerical_native_process_entrypoint() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    let output = children.0.remove(0).wait_with_output().unwrap();
-    let records: Vec<Value> = String::from_utf8(output.stdout)
+    let records: Vec<Value> = std::fs::read_to_string(dir.path().join("rank-0.stdout"))
         .unwrap()
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
