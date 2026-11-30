@@ -4,6 +4,10 @@
 
 ### Added
 
+- Backend ABI v1 with capability discovery, compatibility, resource estimation, artifact preparation, execution, cancellation, result collection, and performance reports, kept separate from controller orchestration and scheduling policy.
+- Strict macOS ARM64 and Linux ARM64/x86-64 native binary validation, digest-pinned Linux container execution with explicit mounts and no implicit Metal access, and a bounded no-import Wasmtime portable ABI.
+- An opt-in executable Metal backend, independently gated CUDA/HIP/OpenCL extension points, exact-contract multi-implementation scheduling, and CPU/Metal reference implementations for vector addition, reduction, matrix multiplication, Monte Carlo integration, and N-body forces.
+
 - A versioned general-purpose YAML DAG engine with scatter/gather, parameter sweeps, conditions, retries, checkpoints, durable recovery, provenance, explicit result caching, CLI inspection and visualization, five runnable workflow examples, and a scheduling scalability benchmark.
 - Per-attempt execution leases and execution IDs, worker health and drain states, fenced report receipts, and crash recovery with persisted retry backoff.
 - Periodic verified application checkpoints with native resume commands and explicit portability rules.

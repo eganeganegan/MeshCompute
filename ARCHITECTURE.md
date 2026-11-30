@@ -6,6 +6,7 @@
 | --- | --- |
 | `mesh` | Controller, SQLite state, worker daemon, subprocess execution, and operator CLI. |
 | `mesh-artifact` | Streaming SHA-256 artifact stores, bounded caches, manifests, and safe task staging. |
+| `mesh-backend` | Versioned native, container, portable Wasmtime, and feature-gated accelerator execution backends plus reference numerical workloads. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
 | `mesh-scheduler` | Deterministic heterogeneous scheduling policies, lazy job arrays, and a discrete-event simulator. |
 | `mesh-workflow` | Versioned DAG specifications, expansion, durable native execution, provenance, recovery, and opt-in caching. |
@@ -31,13 +32,14 @@ flowchart TD
 - Artifact bytes remain outside SQLite. A dedicated streaming service writes verified SHA-256 objects atomically, resumes partial uploads, and feeds bounded worker-local LRU caches. Tasks map immutable digests into isolated relative paths and publish declared outputs plus attempt metadata.
 - Worker sessions and execution attempts have separate leases. SQLite persists the execution ID, report receipt, and retry eligibility. The worker stops its process group on local expiry. The controller fences result and checkpoint publication by the active session and attempt. Application restart files are verified and selected by platform and backend.
 - The [runtime guide](docs/design/native-runtime.md) describes worker enrollment, TLS, and job transitions. The [fault tolerance guide](docs/design/fault-tolerance.md) describes retries, checkpointing, and worker maintenance. The [hardware and resources guide](docs/design/hardware-resources.md) describes discovery, calibration, admission, and optional Linux enforcement.
+- The [execution backend guide](docs/design/execution-backends.md) defines backend ABI v1, portable and accelerator isolation, memory ownership, synchronization, numerical contracts, and the extension process. Multi-implementation selection is controller-independent; the existing `mesh.v1` distributed task remains a native command until a later additive wire revision carries workload bundles.
 
 ## Planned subsystems
 
 ### Data, reproducibility, and security
 
 - Identify immutable inputs and outputs by content digest. Verify them at transfer boundaries and publish output references with the accepted attempt. Use bounded local caches with benefit measured against transfer and recompute cost.
-- The artifact, cache, and local durable workflow portions are implemented; portable Wasm execution and distributed controller workflow orchestration remain planned.
+- The artifact, cache, portable Wasm backend, Metal reference backend, and local durable workflow portions are implemented; distributed backend-bundle transport and controller workflow orchestration remain planned.
 - Workflow definitions should capture dependency edges, input digests, backend constraints, seed and parameters where applicable, and environment provenance. Track the selected backend and toolchain for each attempt. Numerical agreement across backends requires explicit tolerances and validation.
 - Expand current worker and operator authentication with managed enrollment and credential rotation. Keep future artifact access within explicit trust boundaries. Define execution isolation requirements for each new backend.
 - Keep PyO3, C ABI, and Axum interfaces downstream of a stable client API. Build the TypeScript monitoring interface once identifiers, state transitions, and telemetry semantics are stable.

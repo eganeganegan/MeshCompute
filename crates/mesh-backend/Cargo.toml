@@ -1,0 +1,37 @@
+[package]
+name = "mesh-backend"
+description = "Versioned execution backends and reference numerical workloads for MeshCompute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["wasmtime"]
+wasmtime = ["dep:wasmtime"]
+metal = ["dep:metal"]
+cuda = []
+hip = []
+opencl = []
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror = "2"
+tempfile = "3"
+wasmtime = { version = "28", optional = true, default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.31", optional = true }
+
+[dev-dependencies]
+wat = "1"
+
+[[bin]]
+name = "mesh-backend-bench"
+path = "src/bin/benchmark.rs"
+
+[lints]
+workspace = true

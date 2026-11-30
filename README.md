@@ -71,6 +71,20 @@ mesh submit --array inputs/*.dat --array-concurrency 32 --attempts 3 -- program 
 
 Array members are materialized lazily with bounded concurrency and reported individually. See the [scheduling design](docs/design/scheduling.md) for policy assumptions, simulator metrics, and array lifecycle details.
 
+## Execution backends
+
+`mesh-backend` provides versioned native, digest-pinned Linux container, and bounded Wasmtime CPU execution. The optional `metal` feature adds the first custom accelerator backend and five numerically specified CPU/Metal reference workloads. CUDA, HIP/ROCm, and OpenCL are independent feature-gated extension points and are not advertised until their runtime adapters are implemented and validate a usable device.
+
+```sh
+cargo test --locked -p mesh-backend
+cargo test --locked -p mesh-backend --features metal
+cargo run --locked --release -p mesh-backend --bin mesh-backend-bench -- 4096
+cargo run --locked --release -p mesh-backend --features metal \
+  --bin mesh-backend-bench -- 4096 --metal
+```
+
+See the [execution backend guide](docs/design/execution-backends.md) for the backend ABI, portable host restrictions, memory ownership, synchronization, numerical contracts, and extension process.
+
 ## Development
 
 ```sh

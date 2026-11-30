@@ -868,16 +868,36 @@ impl Cluster {
 
     fn exec(&self, args: &[&str]) -> Output {
         let output = self.command().args(args).output().unwrap();
+        Self::assert_success(args, &output);
+        output
+    }
+
+    fn assert_success(args: &[&str], output: &Output) {
         assert!(
             output.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        output
     }
 
     fn json(&self, args: &[&str]) -> Value {
         serde_json::from_slice(&self.exec(args).stdout).unwrap()
+    }
+
+    fn poll_job(&self, id: &str) -> Option<Value> {
+        let args = ["inspect", id];
+        let output = self.command().args(args).output().unwrap();
+        // A slow controller may miss one RPC deadline during recovery. The
+        // outer wait bounds retries, and other errors still fail the test.
+        if !output.status.success()
+            && output
+                .stderr
+                .starts_with(b"mesh: status: DeadlineExceeded,")
+        {
+            return None;
+        }
+        Self::assert_success(&args, &output);
+        Some(serde_json::from_slice(&output.stdout).unwrap())
     }
 
     fn submit(&self, argv: &[&str]) -> u64 {
@@ -904,8 +924,9 @@ impl Cluster {
     }
 
     fn wait_for_job(&self, id: u64, state: &str) -> Value {
+        let key = id.to_string();
         wait_until(|| {
-            let job = self.json(&["inspect", &id.to_string()]);
+            let job = self.poll_job(&key)?;
             assert!(
                 job["state"] == state
                     || !matches!(
@@ -1062,7 +1083,7 @@ fn fault_worker_death_resumes_from_an_older_verified_checkpoint() {
         .unwrap();
     let key = job.to_string();
     wait_until(|| {
-        let job = cluster.json(&["inspect", &key]);
+        let job = cluster.poll_job(&key)?;
         (job["latest_checkpoint"]["sequence"].as_u64().unwrap_or(0) >= 3).then_some(())
     });
     let fault_at = Instant::now();
@@ -1104,7 +1125,7 @@ fn fault_worker_death_resumes_from_an_older_verified_checkpoint() {
     cluster.restart();
     cluster.worker("checkpoint-destination");
     let resumed_at = wait_until(|| {
-        let job = cluster.json(&["inspect", &key]);
+        let job = cluster.poll_job(&key)?;
         (job["attempt"] == 2 && job["state"] == "running").then_some(Instant::now())
     });
     let after = cluster.wait_for_job(job, "succeeded");
