@@ -163,7 +163,13 @@ pub(super) fn sample(root: &Path) -> (Telemetry, Option<(u64, u64)>) {
             _ => {}
         }
     }
-    report.power_source = if ac {
+    report.power_source = if ac && discharging {
+        Reading::estimated(
+            PowerSource::Battery,
+            "Linux power_supply/status and online",
+            "conflicting or hybrid supplies; discharging battery conservatively treated as battery",
+        )
+    } else if ac {
         Reading::measured(PowerSource::Ac, "Linux power_supply")
     } else if discharging {
         Reading::measured(PowerSource::Battery, "Linux power_supply")
@@ -263,6 +269,11 @@ mod tests {
         assert_eq!(power[0].value, 12.0);
         assert_eq!(t.power_source.value, Some(PowerSource::Battery));
         assert_eq!(t.battery_percent.value, Some(30.0));
+        write("sys/class/power_supply/AC/type", "Mains");
+        write("sys/class/power_supply/AC/online", "1");
+        let (hybrid, _) = sample(&root);
+        assert_eq!(hybrid.power_source.value, Some(PowerSource::Battery));
+        assert_eq!(hybrid.power_source.kind, crate::ReadingKind::Estimated);
         fs::remove_dir_all(root).unwrap();
     }
 }

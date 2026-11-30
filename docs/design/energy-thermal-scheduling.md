@@ -29,6 +29,8 @@ Every reading has `value`, `kind` (`measured`, `estimated`, `unavailable`), `sou
 | Power (watts) | Unavailable through enabled public interfaces | Readable hwmon `power*_average`/`power*_input` and battery `power_now`; separate sensor domains |
 | Memory pressure (%) | Estimated Mach VM memory-occupancy proxy, explicitly labeled | Measured memory PSI `some avg10` stalled-time fraction |
 
+Linux reports conflicting online-AC plus discharging-battery signals as an explicit conservative battery-source estimate. This protects against GPU admission during hybrid/battery-assisted operation without claiming certainty about the physical supply.
+
 macOS memory occupancy is not an OS pressure severity and cannot be compared numerically with Linux PSI. NVIDIA/Intel devices lacking the implemented DRM utilization interface remain unavailable, even if another optional vendor tool could expose it. No runtime root access, shell telemetry commands, SMC, IOReport, powermetrics, SDKs, sysfs writes or governor changes are required. Discovery continues to probe hardware before advertising a backend.
 
 Platform references: [Apple thermal state](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum), [Apple power/thermal guidance](https://developer.apple.com/documentation/xcode/responding-to-power-notifications), [Linux CPUFreq](https://docs.kernel.org/admin-guide/pm/cpufreq.html), [Linux hwmon units and domains](https://docs.kernel.org/hwmon/sysfs-interface.html), [power_supply](https://docs.kernel.org/power/power_supply_class.html), [AMDGPU utilization](https://docs.kernel.org/gpu/amdgpu/thermal.html), [PSI](https://docs.kernel.org/accounting/psi.html).

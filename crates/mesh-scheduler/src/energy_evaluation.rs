@@ -51,6 +51,10 @@ pub struct EnergyEvaluationReport {
     pub measured_energy_tasks: u64,
     /// None unless every completed task has comparable instrumentation.
     pub measured_total_joules: Option<f64>,
+    pub measured_energy_scope: Option<String>,
+    pub measured_energy_sources: BTreeSet<String>,
+    /// Conservative sum of supplied absolute instrument errors; unknown if any are missing.
+    pub measured_total_uncertainty_joules: Option<f64>,
     pub measured_joules_per_task: Option<f64>,
     /// Throughput/watts is equivalent to completed tasks/joules for the same window.
     pub measured_tasks_per_joule: Option<f64>,
@@ -244,6 +248,9 @@ fn evaluate_mode(
         hysteresis_retained_decisions: 0,
         measured_energy_tasks: 0,
         measured_total_joules: None,
+        measured_energy_scope: None,
+        measured_energy_sources: BTreeSet::new(),
+        measured_total_uncertainty_joules: None,
         measured_joules_per_task: None,
         measured_tasks_per_joule: None,
         estimated_total_joules: None,
@@ -259,6 +266,7 @@ fn evaluate_mode(
     };
     let mut last = None;
     let mut energy = 0.0;
+    let mut energy_uncertainty = Some(0.0);
     let mut estimated = 0.0;
     let mut estimates = 0;
     let mut probe = 0.0;
@@ -327,6 +335,14 @@ fn evaluate_mode(
         report.hysteresis_retained_decisions += u64::from(d.retained_by_hysteresis);
         if let Some(e) = &outcome.measured_energy {
             energy += e.joules;
+            energy_uncertainty = energy_uncertainty
+                .zip(e.uncertainty_joules)
+                .map(|(a, b)| a + b);
+            if !energy.is_finite() || energy_uncertainty.is_some_and(|v| !v.is_finite()) {
+                return Err("measured energy/uncertainty sum exceeds finite range".into());
+            }
+            report.measured_energy_scope = Some(e.scope.clone());
+            report.measured_energy_sources.insert(e.source.clone());
             report.measured_energy_tasks += 1;
         }
         if let Some(e) = d.estimated_energy {
@@ -361,6 +377,7 @@ fn evaluate_mode(
     }
     if report.measured_energy_tasks == report.completed && report.completed > 0 {
         report.measured_total_joules = Some(energy);
+        report.measured_total_uncertainty_joules = energy_uncertainty;
         report.measured_joules_per_task = Some(energy / report.completed as f64);
         report.measured_tasks_per_joule = Some(report.completed as f64 / energy);
     }
@@ -385,6 +402,40 @@ mod tests {
         assert!(a.iter().all(|r| r.completed + r.paused == 60));
         assert!(a[1].estimated_total_joules < a[0].estimated_total_joules);
         assert!(a[1].degraded_decisions > 0);
+    }
+    #[test]
+    fn physical_fixture_preserves_scope_uncertainty_and_missing_coverage() {
+        // Numerical unit-test fixtures only; these are not hardware measurements.
+        let mut data = EnergyDataset::synthetic(1, 0);
+        data.simulated = false;
+        data.provenance = "unit-test fixture, not a physical experiment".into();
+        for a in &mut data.trials[0].alternatives {
+            a.measured_energy = Some(MeasuredEnergy {
+                joules: 2.0,
+                source: "unit-test meter fixture".into(),
+                scope: "unit-test-system-domain".into(),
+                uncertainty_joules: Some(0.2),
+            });
+        }
+        let reports = evaluate_energy(&data).unwrap();
+        assert!(reports.iter().all(|r| r.measured_total_joules == Some(2.0)
+            && r.measured_total_uncertainty_joules == Some(0.2)));
+        data.trials[0].alternatives[1]
+            .measured_energy
+            .as_mut()
+            .unwrap()
+            .scope = "different-domain".into();
+        assert!(evaluate_energy(&data).is_err());
+        for a in &mut data.trials[0].alternatives {
+            a.measured_energy = None;
+        }
+        assert!(
+            evaluate_energy(&data)
+                .unwrap()
+                .iter()
+                .all(|r| r.measured_total_joules.is_none()
+                    && r.measured_total_uncertainty_joules.is_none())
+        );
     }
     #[test]
     fn rejects_overlap_and_false_measurements() {

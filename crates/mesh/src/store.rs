@@ -946,6 +946,7 @@ impl PlacementWorker {
                 .as_ref()
                 .is_some_and(|cache| capacity_fits(cache, task));
         (self.recovery || task.checkpoint.is_none())
+            && (task.resources.is_none() || self.caps.capacity.is_some())
             && artifact_eligible
             && task.platform.as_ref().is_none_or(|platform| {
                 (platform.os.is_empty() || platform.os == self.caps.os)
@@ -1891,6 +1892,61 @@ mod tests {
         );
         assert_eq!(prediction.sustained_execution_ms, 3000);
         assert!(prediction.explanation.contains("1 sustained samples"));
+    }
+
+    #[test]
+    fn energy_placement_does_not_strand_resource_tasks_on_legacy_workers() {
+        use mesh_protocol::v1::{ResourceCapacity, ResourceRequest};
+        let directory = DatabaseDirectory::new();
+        let mut store = Store::open(&directory.0.join("legacy-energy.db")).unwrap();
+        store
+            .configure_energy(mesh_scheduler::EnergyConfig::default())
+            .unwrap();
+        let session = [9; 16];
+        let legacy = Capabilities {
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            cpu_parallelism: 8,
+            ..Default::default()
+        };
+        let modern = Capabilities {
+            capacity: Some(ResourceCapacity {
+                cpu_slots: 8,
+                max_concurrency: 1,
+                ..Default::default()
+            }),
+            ..legacy.clone()
+        };
+        store
+            .register(1, 100_000, "a-legacy", &session, "", &legacy, false)
+            .unwrap();
+        store
+            .register(1, 100_000, "z-modern", &session, "", &modern, false)
+            .unwrap();
+        let task = Task {
+            argv: vec!["echo".into()],
+            max_attempts: 1,
+            resources: Some(ResourceRequest {
+                cpus: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let job = store.submit(2, task, None).unwrap().id;
+        assert!(
+            store
+                .acquire(3, "a-legacy", &session, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .acquire(4, "z-modern", &session, Some(&[]))
+                .unwrap()
+                .unwrap()
+                .job_id,
+            job
+        );
     }
 
     #[test]
