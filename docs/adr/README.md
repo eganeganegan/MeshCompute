@@ -12,5 +12,6 @@
 | [0008. Versioned durable workflows and explicit reproducibility](0008-versioned-durable-workflows.md) | Accepted |
 | [0009. Versioned execution backends and numerical implementation selection](0009-versioned-execution-backends.md) | Accepted |
 | [0010. Lightweight online performance models and bounded exploration](0010-online-performance-modeling.md) | Accepted |
+| [0011. Unprivileged telemetry and conservative energy/thermal placement](0011-energy-thermal-scheduling.md) | Accepted |
 
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.

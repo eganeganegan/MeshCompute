@@ -75,3 +75,5 @@ cargo run --locked --release -p mesh -- scheduler compare \
 ```
 
 Record the source revision, compiler, command, seeds, task count, and output. Simulator results compare model behavior; they are not physical-cluster performance claims.
+
+See [energy and thermal scheduling](energy-thermal-scheduling.md) for opt-in live objectives, resource protections and sustained assignment batching.

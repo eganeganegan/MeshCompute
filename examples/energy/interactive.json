@@ -1,0 +1,17 @@
+{
+  "mode": "balanced",
+  "resources": {
+    "no_gpu_on_battery": true,
+    "pause_at_thermal_state": "serious",
+    "pause_at_temperature_celsius": 85.0,
+    "temperature_hysteresis_celsius": 5.0,
+    "reserve_cpu_slots": 2,
+    "prefer_efficient_for_long_tasks_ms": 30000,
+    "unknown_telemetry": "pause"
+  },
+  "minimum_decision_interval_ms": 10000,
+  "switch_improvement_percent": 10.0,
+  "maximum_telemetry_age_ms": 15000,
+  "target_batch_duration_ms": 10000,
+  "maximum_batch_size": 16
+}

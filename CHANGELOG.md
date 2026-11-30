@@ -4,6 +4,10 @@
 
 ### Added
 
+- Unprivileged, versioned CPU/GPU utilization, frequency, thermal, battery, source, power-domain and memory-pressure telemetry with explicit measured/estimated/unavailable provenance and uncertainty.
+- Opt-in live completion-time, energy, balanced, battery-preservation and thermal-avoidance scheduling with CPU reserves, battery/GPU protections, thermal cooldown, sustained execution adaptation, stable placement and adaptive assignment batch limits.
+- Controlled energy/thermal collection and trace-replay benchmarks covering cold/sustained throughput, degradation, instrumented energy, responsiveness proxies and scheduling stability without fabricating missing energy measurements.
+
 - Versioned computational performance observations covering task shape, artifacts, hardware, backend, allocations, queue/staging/execution/output timing, memory, thermal, power, and utilization telemetry.
 - Lightweight online calibration, historical-average, EWMA, input-size, hardware-feature, and uncertainty-aware predictors with drift adaptation and bounded exploration of unfamiliar worker/backend combinations.
 - Leakage-resistant predictive scheduling evaluation against FIFO, weighted round-robin, least-loaded, and oracle policies, including synthetic cold-start/drift workloads and a real Apple M4 loopback dataset fixture.

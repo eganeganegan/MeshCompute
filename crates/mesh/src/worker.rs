@@ -82,6 +82,7 @@ struct Worker {
     drain_battery_percent: Option<u8>,
     battery_stop_at: Option<Instant>,
     sample_power_at: Instant,
+    telemetry_sampler: Arc<std::sync::Mutex<mesh_hardware::TelemetrySampler>>,
 }
 
 struct InFlightReport {
@@ -155,6 +156,7 @@ pub async fn start(options: Options) -> Result<()> {
         drain_battery_percent: options.drain_battery_percent,
         battery_stop_at: None,
         sample_power_at: Instant::now(),
+        telemetry_sampler: Arc::default(),
     };
 
     let stop = shutdown();
@@ -295,6 +297,13 @@ impl Worker {
                     cache: Some(cache),
                     known: known.clone(),
                     draining: self.stopping || self.battery_stop_at.is_some(),
+                    telemetry_json: self
+                        .registration
+                        .capabilities
+                        .as_ref()
+                        .expect("local capabilities")
+                        .telemetry_json
+                        .clone(),
                 },
             )))
             .await?
@@ -480,14 +489,37 @@ impl Worker {
     }
 
     async fn sample_power(&mut self) {
-        let Some(threshold) = self.drain_battery_percent else {
-            return;
-        };
         let now = Instant::now();
         if now >= self.sample_power_at {
-            self.sample_power_at = now + Duration::from_secs(10);
-            let power = tokio::task::spawn_blocking(|| Hardware::discover().ok()?.power).await;
-            if let Ok(Some(power)) = power {
+            self.sample_power_at = now + Duration::from_secs(2);
+            let sampler = self.telemetry_sampler.clone();
+            let sample =
+                tokio::task::spawn_blocking(move || sampler.lock().ok().map(|mut s| s.sample()))
+                    .await;
+            if let Ok(Some(sample)) = sample {
+                if let Ok(bytes) = serde_json::to_vec(&sample) {
+                    if bytes.len() <= 64 * 1024 {
+                        self.registration
+                            .capabilities
+                            .as_mut()
+                            .expect("local capabilities")
+                            .telemetry_json = bytes;
+                    }
+                }
+                let Some(threshold) = self.drain_battery_percent else {
+                    return;
+                };
+                let power = mesh_hardware::Power {
+                    source: sample.power_source.value.map(|v| {
+                        match v {
+                            mesh_hardware::PowerSource::Ac => "ac",
+                            mesh_hardware::PowerSource::Battery => "battery",
+                            mesh_hardware::PowerSource::Ups => "ups",
+                        }
+                        .into()
+                    }),
+                    battery_percent: sample.battery_percent.value.map(|v| v as f32),
+                };
                 if power.source.as_deref() == Some("ac") {
                     self.battery_stop_at = None;
                 } else if power.source.as_deref() == Some("battery") {
@@ -1170,6 +1202,7 @@ fn capabilities(hardware: &Hardware, options: &Options) -> Result<Capabilities> 
         inventory_json: serde_json::to_vec(&inventory)?,
         calibration_json: Vec::new(),
         cache: None,
+        telemetry_json: Vec::new(),
         capacity: Some(ResourceCapacity {
             max_concurrency: options.max_concurrency,
             cpu_slots: slots,

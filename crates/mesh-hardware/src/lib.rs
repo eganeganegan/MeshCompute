@@ -14,6 +14,13 @@ use std::{
 use serde::Serialize;
 
 mod calibration;
+mod telemetry;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod telemetry_linux;
+pub use telemetry::{
+    DeviceValue, PowerSource, Reading, ReadingKind, Telemetry, TelemetrySampler, ThermalLevel,
+};
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod linux;

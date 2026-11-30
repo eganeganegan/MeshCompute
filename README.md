@@ -39,6 +39,8 @@ mesh submit --requires gromacs -- gmx --version
 
 Use the [hardware and resources guide](docs/design/hardware-resources.md) for inventory, worker concurrency, calibration, and Linux enforcement.
 
+Opt in to [energy and thermal scheduling](docs/design/energy-thermal-scheduling.md) with `mesh controller start --scheduling-config examples/energy/interactive.json`. It supports five optimization modes, CPU reservations, battery/GPU rules, thermal admission pauses and sustained-performance adaptation. Inspect unprivileged runtime readings with `mesh-worker telemetry --interval-ms 1000 --samples 10`; unavailable energy stays unknown. See the [controlled research protocol](docs/benchmarks/energy-thermal.md) for policy comparisons and instrumentation limits.
+
 ## Artifacts and distributed caches
 
 ```sh

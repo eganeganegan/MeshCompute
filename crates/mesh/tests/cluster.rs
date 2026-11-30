@@ -806,7 +806,14 @@ impl Cluster {
     }
 
     fn start_controller(&mut self, address: &str) {
-        let mut child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        let scheduling = self.dir.join("scheduling.json");
+        let scheduling_args: Vec<&str> = if scheduling.exists() {
+            vec!["--scheduling-config", scheduling.to_str().unwrap()]
+        } else {
+            vec![]
+        };
+        let mut child = command
             .current_dir(&self.dir)
             .env("MESH_OPERATOR_TOKEN", OPERATOR)
             .env("MESH_WORKER_TOKEN", WORKER)
@@ -818,6 +825,7 @@ impl Cluster {
                 "--lease-secs",
                 "4",
             ])
+            .args(scheduling_args)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1346,4 +1354,52 @@ fn fault_administrative_drain_and_graceful_worker_exit_finish_existing_work() {
     wait_until(|| cluster.workers.last_mut().unwrap().0.try_wait().unwrap());
     assert_eq!(cluster.json(&["nodes"])[0]["mode"], "removed");
     eprintln!("{{\"scenario\":\"drain_restore_and_remove\",\"succeeded\":3,\"submitted\":3}}");
+}
+
+#[test]
+fn configured_cpu_reserve_blocks_new_work_and_streams_runtime_telemetry() {
+    let mut cluster = Cluster::new();
+    fs::write(
+        cluster.dir.join("scheduling.json"),
+        r#"{"mode":"balanced","resources":{"reserve_cpu_slots":4096}}"#,
+    )
+    .unwrap();
+    cluster.restart();
+    cluster.worker("interactive");
+    cluster.wait_for_nodes(1);
+    let id = cluster.submit(&["/bin/echo", "reserve"]);
+    wait_until(|| {
+        let nodes = cluster.json(&["nodes"]);
+        (nodes[0]["capabilities"]["telemetry"]["cpu_utilization_percent"]["kind"] == "measured")
+            .then_some(())
+    });
+    assert_eq!(
+        cluster.json(&["inspect", &id.to_string()])["state"],
+        "queued"
+    );
+    fs::write(
+        cluster.dir.join("scheduling.json"),
+        r#"{"mode":"balanced"}"#,
+    )
+    .unwrap();
+    cluster.restart();
+    cluster.wait_for_job(id, "succeeded");
+}
+#[test]
+fn energy_evaluation_cli_reports_unknown_physical_energy() {
+    let output = Command::new(BIN)
+        .args(["scheduler", "energy-evaluate", "--tasks", "30"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reports: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reports.as_array().unwrap().len(), 5);
+    for report in reports.as_array().unwrap() {
+        assert!(report["simulated"].as_bool().unwrap());
+        assert!(report["measured_total_joules"].is_null());
+    }
 }
