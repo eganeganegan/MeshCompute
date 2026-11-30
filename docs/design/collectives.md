@@ -73,8 +73,11 @@ before allocating frames, and at most 256 unmatched messages. Excess unmatched
 messages abort instead of accumulating without limit. Full mailboxes exert TCP
 backpressure; a deadline breaks dependency cycles. Received tensors, collective
 intermediates, caller buffers and concurrent outbound encodings require additional
-memory; the inbound budget is not a whole-process memory limit. Aggregate
-scatter/gather/all-gather/all-to-all contributions are limited to 64 MiB per rank.
+memory; the inbound budget is not a whole-process memory limit. Aggregate contributions (P blocks) for scatter, gather, all-gather, all-to-all,
+reduce and all-reduce are limited to 64 MiB. Reduction inputs therefore have a
+64 MiB/P per-rank bound, keeping out-of-order contribution frames below the
+inbound budget even when a rank waits for a particular source. Broadcast has a
+single 64 MiB source block. Limits are validated before operation agreement.
 
 ## Portable buffers and staging
 
@@ -115,6 +118,8 @@ application. The send buffer is borrowed until completion; receive returns an
 owned tensor. Exact-source receives and full-duplex send/receive can progress
 concurrently. Applications must receive traffic before exhausting bounded queues.
 
+CPU computation and encoding are cooperative: cancellation is observed at async
+suspension points, so synchronous work can delay observation of an expired timer.
 Every public operation accepts a finite `Options` deadline and a clonable
 `Cancellation`. The timeout includes local mutex admission, control agreement,
 transfers and collective completion. Cancel, deadline, invalid operation,

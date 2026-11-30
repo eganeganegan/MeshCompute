@@ -21,7 +21,7 @@ Collective tests cover 1–5 ranks, every root, arbitrary-size trees, unequal/em
 ring chunks, interleaved locality domains, all ten scalar types, shape/endianness,
 concurrent tagged/context-isolated receives, large duplex traffic, integer
 wrapping, float special values, stale sessions, wrong capabilities, mismatched
-manifests/operations/layouts, malformed frames, unsupported algorithms, queue
+manifests/operations/layouts, malformed frames, TLS ciphertext backpressure (using temporary OpenSSL certificates), unsupported algorithms, queue
 overflow, absent members, timeout, cancellation, dropped futures and subprocess
 death. The CLI test kills a participating process and requires its peer to fail
 within a bound.
@@ -34,6 +34,7 @@ cargo test --locked -p mesh-collective --features metal
 cargo build --locked --release -p mesh-collective --features metal
 ```
 
+The TLS regression reports an unverified check if the OpenSSL executable is unavailable.
 The Metal test reports unavailable hardware explicitly; a skipped adapter must
 not be reported as verified. CUDA/HIP/OpenCL, device-direct networking and physical
 big-endian machines are unverified and unsupported. Explicit endianness conversion

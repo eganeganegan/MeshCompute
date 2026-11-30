@@ -131,6 +131,18 @@ fn main() -> Result<()> {
             case.elements <= 8 * 1024 * 1024,
             "case exceeds tensor limit"
         );
+        if !matches!(
+            case.operation,
+            Operation::Barrier | Operation::Broadcast { .. }
+        ) {
+            ensure!(
+                case.elements
+                    .checked_mul(8)
+                    .and_then(|bytes| bytes.checked_mul(manifest.members.len()))
+                    .is_some_and(|bytes| bytes <= 64 * 1024 * 1024),
+                "aggregate case exceeds 64 MiB limit"
+            );
+        }
     }
     let token = env::var("MESH_GROUP_TOKEN")?;
     let security = security()?;

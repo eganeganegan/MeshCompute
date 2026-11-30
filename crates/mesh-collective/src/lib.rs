@@ -23,7 +23,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     net::TcpListener,
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
 };
@@ -152,13 +152,11 @@ impl WorkerGroup {
                     tokio::select! { result=reading=>if let Err(error)=result {if !closing.load(Ordering::SeqCst) {fail.abort(format!("rank {peer} data disconnect/protocol error: {error}"));}}, _=fail.failed()=>{} }
                 });
             }
-            Ok(Self(Arc::new(Inner{group,rank,peers,control,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing})))
+            let joined = Self(Arc::new(Inner{group,rank,peers,control,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing}));
+            // Keep confirmation inside the same total admission deadline.
+            joined.communicator(0).execute(Operation::Barrier, vec![], options).await?;
+            Ok(joined)
         }).await?;
-        // Admission also confirms that every rank established its bulk links.
-        joined
-            .communicator(0)
-            .execute(Operation::Barrier, vec![], options)
-            .await?;
         Ok(joined)
     }
     pub fn rank(&self) -> usize {
@@ -246,12 +244,12 @@ impl Communicator {
             .unwrap()
             .lock()
             .await;
-        writer.write_u32((25 + encoded.len()).try_into()?).await?;
-        writer.write_u8(class).await?;
-        writer.write_u64(self.context).await?;
-        writer.write_u64(sequence).await?;
-        writer.write_u64(tag).await?;
-        writer.write_all(&encoded).await?;
+        let mut header = [0u8; 25];
+        header[0] = class;
+        header[1..9].copy_from_slice(&self.context.to_be_bytes());
+        header[9..17].copy_from_slice(&sequence.to_be_bytes());
+        header[17..25].copy_from_slice(&tag.to_be_bytes());
+        transport::write_parts_frame(&mut *writer, &header, &encoded).await?;
         Ok(())
     }
     async fn accept(&self, source: usize, class: u8, sequence: u64, tag: u64) -> Result<Tensor> {

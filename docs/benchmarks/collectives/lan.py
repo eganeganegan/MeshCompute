@@ -109,8 +109,14 @@ def main():
             for i,case in enumerate(local_plan):
                 report["trials"].append({"case":case,"ranks":n,"rank_max_samples_ns":[max(rank[i]["samples_ns"][j] for rank in records) for j in range(a.iterations)],"rank_records":[rank[i] for rank in records]})
             Path(a.output).write_text(json.dumps(report,indent=2)+"\n")
-        except BaseException:
-            for _,err in streams:err.seek(0);print(err.read(),file=__import__("sys").stderr)
+        except BaseException as error:
+            report["failure"] = str(error)
+            report["partial_rank_records"] = []
+            for out,err in streams:
+                out.seek(0)
+                report["partial_rank_records"].append([json.loads(line) for line in out if line.strip()])
+                err.seek(0);print(err.read(),file=__import__("sys").stderr)
+            Path(a.output).write_text(json.dumps(report,indent=2)+"\n")
             raise
         finally:
             for proc in processes:

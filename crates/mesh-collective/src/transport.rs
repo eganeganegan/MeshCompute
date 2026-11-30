@@ -105,8 +105,22 @@ pub async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin + ?Sized),
     bytes: &[u8],
 ) -> Result<()> {
-    writer.write_u32(bytes.len().try_into()?).await?;
+    write_parts_frame(writer, &[], bytes).await
+}
+/// Flush the complete frame before switching to a different connection. A TLS
+/// writer can accept the last plaintext bytes while ciphertext remains buffered.
+/// Without this flush a receiver can wait forever for the tail of a large frame.
+pub async fn write_parts_frame(
+    writer: &mut (impl AsyncWrite + Unpin + ?Sized),
+    header: &[u8],
+    bytes: &[u8],
+) -> Result<()> {
+    writer
+        .write_u32((header.len() + bytes.len()).try_into()?)
+        .await?;
+    writer.write_all(header).await?;
     writer.write_all(bytes).await?;
+    writer.flush().await?;
     Ok(())
 }
 pub async fn read_frame(
@@ -267,5 +281,101 @@ mod tests {
         writer.write_all(&[1, 2]).await.unwrap();
         drop(writer);
         assert!(read_frame(&mut reader, 1024).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod tls_regression {
+    use super::*;
+    use std::process::{Command, Stdio};
+    #[tokio::test]
+    async fn tls_frame_tail_is_flushed_under_backpressure() -> Result<()> {
+        // Default CI platforms provide OpenSSL. Keep GPU SDKs and test-only key
+        // material out of the workspace; keys exist only in this temporary dir.
+        if Command::new("openssl").arg("version").output().is_err() {
+            eprintln!("TLS regression unverified: openssl executable unavailable");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("cert.cnf"),
+            "[req]\ndistinguished_name=dn\nx509_extensions=ca\nprompt=no\n[dn]\nCN=mesh-collective-test\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n[leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:mesh-collective\n",
+        )?;
+        for args in [
+            vec![
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out",
+                "ca.pem", "-days", "1", "-config", "cert.cnf",
+            ],
+            vec![
+                "req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr",
+                "-config", "cert.cnf",
+            ],
+            vec![
+                "x509",
+                "-req",
+                "-in",
+                "leaf.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-out",
+                "leaf.pem",
+                "-days",
+                "1",
+                "-extfile",
+                "cert.cnf",
+                "-extensions",
+                "leaf",
+            ],
+        ] {
+            ensure!(
+                Command::new("openssl")
+                    .args(args)
+                    .current_dir(dir.path())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()?
+                    .success(),
+                "generating ephemeral test certificate"
+            );
+        }
+        let security = Security::mutual_tls(
+            &std::fs::read(dir.path().join("ca.pem"))?,
+            &std::fs::read(dir.path().join("leaf.pem"))?,
+            &std::fs::read(dir.path().join("leaf.key"))?,
+            "mesh-collective".into(),
+        )?;
+        // 512 bytes forces TLS ciphertext backpressure even for its last record.
+        let (client, server) = tokio::io::duplex(512);
+        let (client, server) = tokio::join!(
+            TlsConnector::from(security.client)
+                .connect(ServerName::try_from("mesh-collective")?, client),
+            TlsAcceptor::from(security.server).accept(server)
+        );
+        let mut client = client?;
+        let mut server = server?;
+        let payload = vec![37u8; 1024 * 1024 + 7];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sending = async {
+            write_parts_frame(&mut client, &[9u8; 25], &payload).await?;
+            rx.await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let receiving = async {
+            let frame = read_frame(&mut server, 2 * 1024 * 1024).await?;
+            ensure!(
+                frame[..25] == [9u8; 25] && frame[25..] == payload,
+                "TLS payload corrupted"
+            );
+            let _ = tx.send(());
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(sending, receiving)
+        })
+        .await??;
+        Ok(())
     }
 }

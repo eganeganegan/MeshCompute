@@ -104,17 +104,14 @@ impl Operation {
                 "collective input layouts differ"
             );
         }
-        if matches!(
-            self,
-            Self::AllGather { .. } | Self::AllToAll | Self::Scatter { .. } | Self::Gather { .. }
-        ) {
+        if !matches!(self, Self::Barrier | Self::Broadcast { .. }) {
             ensure!(
                 first
                     .bytes()
                     .len()
                     .checked_mul(size)
                     .is_some_and(|n| n <= crate::buffer::MAX_TENSOR_BYTES),
-                "aggregate operation exceeds 64 MiB per rank"
+                "aggregate operation exceeds 64 MiB across group contributions"
             );
         }
         Ok(Some(first.layout().clone()))
@@ -605,5 +602,44 @@ impl Communicator {
                 Ok(result.into_iter().map(Option::unwrap).collect())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reductions_reject_aggregate_buffers_that_can_starve_receive_admission() {
+        let input = Tensor::new(
+            crate::DType::U8,
+            vec![17 * 1024 * 1024],
+            vec![0; 17 * 1024 * 1024],
+            Endian::Little,
+        )
+        .unwrap();
+        for algorithm in [
+            Algorithm::Linear,
+            Algorithm::Tree,
+            Algorithm::Ring,
+            Algorithm::RecursiveDoubling,
+            Algorithm::Hierarchical,
+        ] {
+            assert!(
+                Operation::AllReduce {
+                    reduction: Reduction::Sum,
+                    algorithm
+                }
+                .validate(0, 4, std::slice::from_ref(&input))
+                .is_err()
+            );
+        }
+        assert!(
+            Operation::Broadcast {
+                root: 0,
+                algorithm: Algorithm::Tree
+            }
+            .validate(0, 4, &[input])
+            .is_ok()
+        );
     }
 }
