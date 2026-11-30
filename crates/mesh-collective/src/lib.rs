@@ -114,8 +114,8 @@ impl WorkerGroup {
             };
             let connecting=async {
                 let mut sockets=vec![];
-                for peer in rank+1..group.members.len() {
-                    let mut stream=transport::connect(group.members[peer].data_address,&security).await?;
+                for (peer, member) in group.members.iter().enumerate().skip(rank+1) {
+                    let mut stream=transport::connect(member.data_address,&security).await?;
                     write_json(&mut stream,&Hello{digest:digest.clone(),token:token.into(),rank}).await?;
                     let hello: Hello=read_json(&mut stream).await?;
                     ensure!(hello.digest==digest && transport::token_equal(&hello.token,token) && hello.rank==peer,"peer identity mismatch");
