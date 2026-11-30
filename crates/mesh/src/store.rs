@@ -53,6 +53,7 @@ pub struct LeaseState {
 pub struct Store {
     conn: Connection,
     _lock: fs::File,
+    energy: Option<mesh_scheduler::EnergyScheduler>,
 }
 
 impl Store {
@@ -116,7 +117,33 @@ impl Store {
         }
         validate_recovery(&tx).context("validating persisted controller state")?;
         tx.commit()?;
-        Ok(Self { conn, _lock: lock })
+        Ok(Self {
+            conn,
+            _lock: lock,
+            energy: None,
+        })
+    }
+
+    pub fn configure_energy(
+        &mut self,
+        config: mesh_scheduler::EnergyConfig,
+    ) -> std::result::Result<(), String> {
+        self.energy = Some(mesh_scheduler::EnergyScheduler::new(config)?);
+        Ok(())
+    }
+
+    fn write_with_energy<T>(
+        &mut self,
+        now: i64,
+        f: impl FnOnce(&Transaction<'_>, &mut Option<mesh_scheduler::EnergyScheduler>) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        expire(&tx, now)?;
+        let value = f(&tx, &mut self.energy)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     fn write<T>(&mut self, now: i64, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
@@ -144,7 +171,7 @@ impl Store {
         caps: &Capabilities,
         recovery: bool,
     ) -> Result<LeaseState> {
-        self.write(now, |tx| {
+        let state=self.write(now, |tx| {
             let changed = tx.execute(
                 "INSERT INTO workers(id, session, name, caps, os, arch, seen_at, expires_at, recovery)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -176,9 +203,14 @@ impl Store {
                 ));
             }
             lease_state(tx, id)
-        })
+        })?;
+        if let Some(scheduler) = &mut self.energy {
+            scheduler.forget_worker(id);
+        }
+        Ok(state)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn heartbeat(
         &mut self,
@@ -189,6 +221,21 @@ impl Store {
         cache: Option<ArtifactCacheInventory>,
         known: &[Attempt],
         draining: bool,
+    ) -> Result<LeaseState> {
+        self.heartbeat_with_telemetry(now, ttl, id, session, cache, known, draining, Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn heartbeat_with_telemetry(
+        &mut self,
+        now: i64,
+        ttl: i64,
+        id: &str,
+        session: &[u8],
+        cache: Option<ArtifactCacheInventory>,
+        known: &[Attempt],
+        draining: bool,
+        telemetry_json: Vec<u8>,
     ) -> Result<LeaseState> {
         self.write(now, |tx| {
             let mut caps: Capabilities = tx
@@ -202,9 +249,8 @@ impl Store {
                     Code::FailedPrecondition,
                     "worker session is not live",
                 ))?;
-            if cache.is_some() {
-                caps.cache = cache;
-            }
+            if cache.is_some() { caps.cache = cache; }
+            if !telemetry_json.is_empty() { caps.telemetry_json = telemetry_json; }
             let changed = tx.execute(
                 "UPDATE workers SET seen_at=?1, expires_at=?2, caps=?5, local_drain=?6
                  WHERE id=?3 AND session=?4 AND expires_at > ?1 AND mode<>3",
@@ -298,7 +344,7 @@ impl Store {
         session: &[u8],
         known: Option<&[Attempt]>,
     ) -> Result<Option<AssignedTask>> {
-        self.write(now, |tx| {
+        self.write_with_energy(now, |tx, energy| {
             require_live(tx, now, id, session)?;
             let active = {
                 let mut stmt = tx.prepare_cached(
@@ -349,7 +395,7 @@ impl Store {
                         if known.is_none() || !artifact_worker_can_run(tx, id, &task)? {
                             continue;
                         }
-                        if !task.inputs.is_empty() {
+                        if !task.inputs.is_empty() && energy.is_none() {
                             if peers.is_none() {
                                 peers = Some(placement_workers(tx, now)?);
                             }
@@ -362,19 +408,28 @@ impl Store {
                             }
                         }
                     }
-                    candidate = Some((row.get::<_, i64>(0)?, reservation));
+                    let mut placement_reason=String::new();
+                    if let Some(scheduler) = energy.as_mut() {
+                        if peers.is_none() { peers = Some(placement_workers(tx,now)?); }
+                        let workers=peers.as_deref().unwrap_or_default();
+                        let candidates: Vec<_> = workers.iter().filter(|peer|peer.eligible(&task)).map(|peer|peer.energy_candidate(&task)).collect();
+                        let Some(decision)=scheduler.select(now.max(0) as u64,&energy_task_class(&task),&candidates) else {continue;};
+                        if decision.worker_id != id {continue;}
+                        placement_reason=serde_json::to_string(&decision).unwrap_or_default();
+                    }
+                    candidate = Some((row.get::<_, i64>(0)?, reservation, placement_reason));
                     break;
                 }
                 candidate
             };
-            let Some((job_id, reservation)) = candidate else { return Ok(None); };
+            let Some((job_id, reservation, placement_reason)) = candidate else { return Ok(None); };
             let task = tx.query_row(
-                "UPDATE jobs SET state=?1, worker_id=?2, attempt=attempt+1, reason='', reservation=?4,
+                "UPDATE jobs SET state=?1, worker_id=?2, attempt=attempt+1, reason=?7, reservation=?4,
                     execution_id=randomblob(16),
                     lease_until=CASE WHEN ?5 THEN ?6 END, retry_at=0, result=NULL, logs=NULL,
                     artifact_results=NULL
                  WHERE id=?3 AND state=1 RETURNING id, state, task, attempt, reservation, execution_id",
-                params![RUNNING, id, job_id, reservation.encode_to_vec(), recovery, expires], assignment,
+                params![RUNNING, id, job_id, reservation.encode_to_vec(), recovery, expires, placement_reason], assignment,
             )?;
             with_checkpoints(tx, now, id, task).map(Some)
         })
@@ -402,9 +457,9 @@ impl Store {
     ) -> Result<()> {
         let fingerprint = Sha256::digest(request.encode_to_vec());
         let job_id = request.job_id as i64;
-        self.write(now, |tx| {
+        let observation = self.write(now, |tx| {
             let Some((state, task)) = check_report(tx, now, id, session, &request, fingerprint.as_slice())? else {
-                return Ok(());
+                return Ok(None);
             };
             let summary = request.result.as_ref().expect("validated report summary");
             let logs = request
@@ -455,8 +510,12 @@ impl Store {
                 "INSERT INTO report_receipts VALUES (?1,?2,?3,?4,?5)",
                 params![job_id, request.attempt, id, session, fingerprint.as_slice()],
             )?;
-            Ok(())
-        })
+            Ok((next == JobState::Succeeded && summary.duration_ms > 0).then(|| (energy_task_class(&task),summary.duration_ms)))
+        })?;
+        if let (Some(scheduler), Some((class, duration))) = (&mut self.energy, observation) {
+            scheduler.observe(now.max(0) as u64, id, &class, duration);
+        }
+        Ok(())
     }
 
     pub fn publish_checkpoint(
@@ -880,11 +939,14 @@ struct PlacementWorker {
 
 impl PlacementWorker {
     fn eligible(&self, task: &Task) -> bool {
-        let Some(cache) = self.caps.cache.as_ref() else {
-            return false;
-        };
+        let artifact_eligible = (task.inputs.is_empty() && task.outputs.is_empty())
+            || self
+                .caps
+                .cache
+                .as_ref()
+                .is_some_and(|cache| capacity_fits(cache, task));
         (self.recovery || task.checkpoint.is_none())
-            && capacity_fits(cache, task)
+            && artifact_eligible
             && task.platform.as_ref().is_none_or(|platform| {
                 (platform.os.is_empty() || platform.os == self.caps.os)
                     && (platform.arch.is_empty() || platform.arch == self.caps.arch)
@@ -893,8 +955,27 @@ impl PlacementWorker {
                 .is_some()
     }
 
+    fn energy_candidate(&self, task: &Task) -> mesh_scheduler::EnergyCandidate {
+        let compute_ms = (1_000.0 * 1_000_000_000.0 / self.compute_rate).ceil() as u64;
+        mesh_scheduler::EnergyCandidate {
+            worker_id: self.id.clone(),
+            telemetry: serde_json::from_slice(&self.caps.telemetry_json).ok(),
+            cpu_capacity: self.capacity.cpu_slots,
+            active_cpu_slots: self
+                .reservations
+                .iter()
+                .fold(0u32, |a, r| a.saturating_add(r.cpus)),
+            requested_cpu_slots: task.resources.as_ref().map_or(1, |r| r.cpus.max(1)),
+            gpu_workload: task.resources.as_ref().is_some_and(|r| r.gpu_count > 0),
+            active_tasks: self.reservations.len() as u32,
+            baseline_execution_ms: compute_ms,
+            transfer_ms: self.estimate(task).saturating_sub(compute_ms),
+        }
+    }
+
     fn estimate(&self, task: &Task) -> u64 {
-        let cache = self.caps.cache.as_ref().expect("eligible cache");
+        let defaults = ArtifactCacheInventory::default();
+        let cache = self.caps.cache.as_ref().unwrap_or(&defaults);
         let mut missing_bytes = 0u64;
         let mut missing_count = 0u32;
         let mut seen = std::collections::HashSet::new();
@@ -961,9 +1042,8 @@ fn placement_workers(tx: &Transaction<'_>, now: i64) -> Result<Vec<PlacementWork
     let mut workers = Vec::new();
     for row in rows {
         let (id, caps, recovery) = row?;
-        let Some(cache) = caps.cache.as_ref() else {
-            continue;
-        };
+        let defaults = ArtifactCacheInventory::default();
+        let cache = caps.cache.as_ref().unwrap_or(&defaults);
         let active = reservations
             .query_map([&id], |row| {
                 Ok(optional_message(row, 0)?.unwrap_or_else(resources::legacy_reservation))
@@ -1074,6 +1154,16 @@ fn decode<T: Message + Default>(bytes: &[u8], index: usize) -> rusqlite::Result<
     T::decode(bytes).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(index, Type::Blob, Box::new(error))
     })
+}
+
+fn energy_task_class(task: &Task) -> String {
+    // Exact command, allocation, platform and input content. This deliberately
+    // avoids generalizing unrelated native workloads or mixing different shapes.
+    let mut comparable = task.clone();
+    comparable.max_attempts = 0;
+    comparable.retry = None;
+    comparable.checkpoint = None;
+    format!("{:x}", Sha256::digest(comparable.encode_to_vec()))
 }
 
 #[cfg(test)]
@@ -1687,6 +1777,219 @@ mod tests {
                 .unwrap()
                 .job_id,
             waiting
+        );
+    }
+
+    #[test]
+    fn energy_placement_overrides_artifact_speed_and_learns_accepted_results_once() {
+        use mesh_protocol::v1::{ArtifactInput, ArtifactKind};
+        use mesh_scheduler::{EnergyConfig, OptimizationMode, ResourcePolicy};
+        let directory = DatabaseDirectory::new();
+        let mut store = Store::open(&directory.0.join("energy.db")).unwrap();
+        let mut config = EnergyConfig {
+            mode: OptimizationMode::Energy,
+            ..EnergyConfig::default()
+        };
+        config.workers.insert(
+            "fast".into(),
+            ResourcePolicy {
+                estimated_active_watts: Some(100.0),
+                ..ResourcePolicy::default()
+            },
+        );
+        config.workers.insert(
+            "efficient".into(),
+            ResourcePolicy {
+                estimated_active_watts: Some(10.0),
+                ..ResourcePolicy::default()
+            },
+        );
+        store.configure_energy(config).unwrap();
+        let session = [7; 16];
+        let object = ArtifactDescriptor {
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size: 1,
+            kind: ArtifactKind::Input as i32,
+        };
+        for (id, rate) in [("fast", 2_000_000_000u64), ("efficient", 500_000_000)] {
+            let caps = Capabilities {
+                os: "linux".into(),
+                arch: "aarch64".into(),
+                cpu_parallelism: 2,
+                calibration_json: serde_json::to_vec(
+                    &serde_json::json!({"floating_point_ops_per_second":rate}),
+                )
+                .unwrap(),
+                cache: Some(ArtifactCacheInventory {
+                    capacity_bytes: Some(1024),
+                    artifacts: vec![object.clone()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            store
+                .register(1, 100_000, id, &session, "", &caps, false)
+                .unwrap();
+        }
+        let task = Task {
+            argv: vec!["echo".into()],
+            max_attempts: 1,
+            inputs: vec![ArtifactInput {
+                artifact: Some(object),
+                path: "in".into(),
+                executable: false,
+            }],
+            ..Default::default()
+        };
+        let job = store.submit(2, task.clone(), None).unwrap();
+        assert!(
+            store
+                .acquire(3, "fast", &session, Some(&[]))
+                .unwrap()
+                .is_none()
+        );
+        let assigned = store
+            .acquire(3, "efficient", &session, Some(&[]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(assigned.job_id, job.id);
+        let reason = store.get(4, job.id as i64).unwrap().reason;
+        let decision: mesh_scheduler::EnergyDecision = serde_json::from_str(&reason).unwrap();
+        assert_eq!(decision.worker_id, "efficient");
+        let report = ReportRequest {
+            job_id: assigned.job_id,
+            attempt: assigned.attempt,
+            result: Some(ResultSummary {
+                exit_code: Some(0),
+                duration_ms: 3000,
+                ..Default::default()
+            }),
+            logs: Some(JobLogs::default()),
+            ..Default::default()
+        };
+        store
+            .report(5, "efficient", &session, report.clone())
+            .unwrap();
+        store.report(6, "efficient", &session, report).unwrap();
+        let caps = Capabilities {
+            cpu_parallelism: 2,
+            ..Default::default()
+        };
+        let peer = PlacementWorker {
+            id: "efficient".into(),
+            capacity: resources::capacity(caps.clone()),
+            caps,
+            reservations: vec![],
+            cached: Default::default(),
+            compute_rate: 500_000_000.0,
+            recovery: false,
+        };
+        let prediction = store.energy.as_ref().unwrap().predict(
+            7,
+            &energy_task_class(&task),
+            &peer.energy_candidate(&task),
+        );
+        assert_eq!(prediction.sustained_execution_ms, 3000);
+        assert!(prediction.explanation.contains("1 sustained samples"));
+    }
+
+    #[test]
+    fn telemetry_pauses_new_assignments_without_cancelling_running_attempts() {
+        use mesh_hardware::{Reading, Telemetry, ThermalLevel};
+        use mesh_scheduler::{EnergyConfig, ResourcePolicy};
+        let directory = DatabaseDirectory::new();
+        let mut store = Store::open(&directory.0.join("thermal.db")).unwrap();
+        store
+            .configure_energy(EnergyConfig {
+                resources: ResourcePolicy {
+                    pause_at_thermal_state: Some(ThermalLevel::Serious),
+                    ..ResourcePolicy::default()
+                },
+                ..EnergyConfig::default()
+            })
+            .unwrap();
+        let session = [5; 16];
+        let sample = |now, state| {
+            serde_json::to_vec(&Telemetry {
+                sampled_at_unix_ms: now,
+                thermal_state: Reading::measured(state, "test"),
+                ..Telemetry::default()
+            })
+            .unwrap()
+        };
+        let caps = Capabilities {
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            cpu_parallelism: 2,
+            capacity: Some(mesh_protocol::v1::ResourceCapacity {
+                cpu_slots: 2,
+                max_concurrency: 2,
+                ..Default::default()
+            }),
+            telemetry_json: sample(1, ThermalLevel::Nominal),
+            ..Default::default()
+        };
+        store
+            .register(1, 100_000, "worker", &session, "", &caps, true)
+            .unwrap();
+        let task = Task {
+            argv: vec!["sleep".into(), "1".into()],
+            max_attempts: 1,
+            ..Default::default()
+        };
+        let first = store.submit(2, task.clone(), None).unwrap().id;
+        store.submit(2, task, None).unwrap();
+        let assigned = store
+            .acquire(3, "worker", &session, Some(&[]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, assigned.job_id);
+        let known = vec![Attempt {
+            job_id: first,
+            attempt: assigned.attempt,
+        }];
+        let lease = store
+            .heartbeat_with_telemetry(
+                4,
+                100_000,
+                "worker",
+                &session,
+                None,
+                &known,
+                false,
+                sample(4, ThermalLevel::Critical),
+            )
+            .unwrap();
+        assert!(lease.cancellations.is_empty());
+        assert_eq!(lease.active, known);
+        assert!(
+            store
+                .acquire(5, "worker", &session, Some(&known))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.get(5, first as i64).unwrap().state,
+            JobState::Running as i32
+        );
+        assert_eq!(
+            store
+                .acquire(6, "worker", &session, Some(&[]))
+                .unwrap()
+                .unwrap()
+                .job_id,
+            first
+        );
+        // Missing telemetry on a legacy heartbeat preserves the previous sample;
+        // its age will still expire under the scheduler's freshness policy.
+        store
+            .heartbeat(7, 100_000, "worker", &session, None, &known, false)
+            .unwrap();
+        assert!(
+            store
+                .acquire(8, "worker", &session, Some(&known))
+                .unwrap()
+                .is_none()
         );
     }
 

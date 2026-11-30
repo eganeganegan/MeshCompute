@@ -125,3 +125,74 @@ fn total_memory() -> Option<u64> {
     };
     (result == 0 && size == size_of::<u64>() && bytes > 0).then_some(bytes)
 }
+
+pub(super) fn telemetry() -> (crate::Telemetry, Option<(u64, u64)>) {
+    use crate::{PowerSource, Reading, ThermalLevel};
+    #[derive(Default, serde::Deserialize)]
+    struct Sample {
+        cpu: Option<(u64, u64)>,
+        memory_occupancy: Option<f64>,
+        thermal: Option<u32>,
+        source: Option<PowerSource>,
+        battery_percent: Option<f64>,
+        battery_state: Option<String>,
+    }
+    unsafe extern "C" {
+        fn mesh_apple_telemetry() -> *mut libc::c_char;
+    }
+    // SAFETY: owned malloc buffer from the Objective-C shim, freed once after decode.
+    let pointer = unsafe { mesh_apple_telemetry() };
+    let sample: Sample = if pointer.is_null() {
+        Sample::default()
+    } else {
+        let sample = serde_json::from_slice(unsafe { CStr::from_ptr(pointer) }.to_bytes())
+            .unwrap_or_default();
+        unsafe { libc::free(pointer.cast()) };
+        sample
+    };
+    let thermal_state = match sample.thermal {
+        Some(n @ 0..=3) => Reading::measured(
+            [
+                ThermalLevel::Nominal,
+                ThermalLevel::Fair,
+                ThermalLevel::Serious,
+                ThermalLevel::Critical,
+            ][n as usize],
+            "NSProcessInfo.thermalState",
+        ),
+        _ => Reading::unavailable("NSProcessInfo thermal state unavailable"),
+    };
+    let mut t = crate::Telemetry {
+        thermal_state,
+        ..crate::Telemetry::default()
+    };
+    if let Some(v) = sample.memory_occupancy {
+        t.memory_pressure_percent = Reading::estimated(
+            v,
+            "Mach HOST_VM_INFO64",
+            "memory occupancy proxy; not OS memory-pressure severity or Linux PSI",
+        );
+    }
+    if let Some(v) = sample.source {
+        t.power_source = Reading::measured(v, "IOPSGetProvidingPowerSourceType");
+    }
+    if let Some(v) = sample.battery_percent {
+        t.battery_percent = Reading::measured(v, "IOPowerSources current/max capacity");
+    }
+    if let Some(v) = sample.battery_state {
+        t.battery_state = Reading::measured(v, "IOPowerSources power source state");
+    }
+    t.gpu_utilization_percent = Reading::unavailable(
+        "no supported unprivileged system GPU utilization interface enabled on macOS",
+    );
+    t.cpu_frequency_mhz = Reading::unavailable(
+        "no supported unprivileged live Apple Silicon frequency interface enabled",
+    );
+    t.power_watts = Reading::unavailable(
+        "no supported unprivileged system wattmeter enabled; use external instrumentation for energy research",
+    );
+    t.temperature_celsius = Reading::unavailable(
+        "public Foundation thermal severity used; no private SMC temperature keys",
+    );
+    (t, sample.cpu)
+}

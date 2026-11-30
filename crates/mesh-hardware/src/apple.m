@@ -144,3 +144,63 @@ char *mesh_apple_inventory(void) {
         return data == NULL ? NULL : strdup(data);
     }
 }
+
+// Public Mach and Foundation/IOPowerSources interfaces only. No SMC, private
+// IOReport keys, powermetrics subprocess, entitlements, or root requirement.
+char *mesh_apple_telemetry(void) {
+    @autoreleasepool {
+        NSMutableDictionary *report = [NSMutableDictionary dictionary];
+        host_cpu_load_info_data_t cpu;
+        mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+        mach_port_t host = mach_host_self();
+        if (host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &count) == KERN_SUCCESS) {
+            uint64_t total = 0;
+            for (int i = 0; i < CPU_STATE_MAX; ++i) total += cpu.cpu_ticks[i];
+            report[@"cpu"] = @[@(total), @(cpu.cpu_ticks[CPU_STATE_IDLE])];
+        }
+        vm_statistics64_data_t vm;
+        count = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
+            uint64_t free = (uint64_t)vm.free_count + vm.inactive_count;
+            uint64_t total = free + vm.active_count + vm.wire_count + vm.compressor_page_count;
+            if (total > 0) report[@"memory_occupancy"] = @(100.0 * (1.0 - (double)free / total));
+        }
+        mach_port_deallocate(mach_task_self(), host);
+        report[@"thermal"] = @(NSProcessInfo.processInfo.thermalState);
+        CFTypeRef sources = IOPSCopyPowerSourcesInfo();
+        if (sources != NULL) {
+            CFStringRef source = IOPSGetProvidingPowerSourceType(sources);
+            if (source != NULL) {
+                NSString *name = (__bridge NSString *)source;
+                if ([name isEqual:@kIOPSACPowerValue]) report[@"source"] = @"ac";
+                else if ([name isEqual:@kIOPSBatteryPowerValue]) report[@"source"] = @"battery";
+                else if ([name isEqual:@"UPS Power"]) report[@"source"] = @"ups";
+            }
+            CFArrayRef list = IOPSCopyPowerSourcesList(sources);
+            if (list != NULL) {
+                for (CFIndex i = 0; i < CFArrayGetCount(list); ++i) {
+                    NSDictionary *d = (__bridge NSDictionary *)IOPSGetPowerSourceDescription(sources, CFArrayGetValueAtIndex(list, i));
+                    if (![d[@kIOPSTypeKey] isEqual:@kIOPSInternalBatteryType]) continue;
+                    NSNumber *maximum = d[@kIOPSMaxCapacityKey];
+                    NSNumber *current = d[@kIOPSCurrentCapacityKey];
+                    if (maximum.doubleValue > 0 && current != nil) report[@"battery_percent"] = @(100.0 * current.doubleValue / maximum.doubleValue);
+                    NSString *state = d[@kIOPSPowerSourceStateKey];
+                    NSNumber *charging = d[@kIOPSIsChargingKey];
+                    if ([charging isKindOfClass:NSNumber.class] && charging.boolValue) {
+                        report[@"battery_state"] = @"charging";
+                    } else if ([state isEqual:@kIOPSBatteryPowerValue]) {
+                        report[@"battery_state"] = @"discharging";
+                    } else if ([charging isKindOfClass:NSNumber.class]) {
+                        report[@"battery_state"] = @"not-charging";
+                    }
+                    break;
+                }
+                CFRelease(list);
+            }
+            CFRelease(sources);
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:report options:0 error:NULL];
+        const char *data = [[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] UTF8String];
+        return data == NULL ? NULL : strdup(data);
+    }
+}

@@ -22,7 +22,7 @@ use crate::{Token, authenticated, channel, controller, random, resources, rpc, w
 const DEFAULT_CONTROLLER: &str = "http://127.0.0.1:50051";
 const HELP: &str = "Usage:
   mesh controller start [--listen IP:PORT] [--db PATH] [--artifact-store PATH] [--lease-secs SECONDS]
-      [--tls-cert PEM --tls-key PEM]
+      [--tls-cert PEM --tls-key PEM] [--scheduling-config PATH]
   mesh worker start [--controller URL] [--ca PEM] [--name NAME] [--identity PATH]
       [--cpu-slots N] [--memory-limit SIZE] [--max-concurrency N]
       [--gpu-devices LIST] [--gpu-memory-limit SIZE]
@@ -52,6 +52,7 @@ const HELP: &str = "Usage:
   mesh artifact inventory
   mesh scheduler simulate [--policy NAME] [--seed N] [--workload-seed N] [--tasks N]
   mesh scheduler compare [--seed N] [--workload-seed N] [--tasks N]
+  mesh scheduler energy-evaluate [--dataset synthetic|PATH] [--workload-seed N] [--tasks N]
   mesh scheduler evaluate [--dataset synthetic|PATH] [--workload-seed N] [--tasks N]
 
 Operator commands also accept --controller URL and --ca PEM. They default to
@@ -97,6 +98,16 @@ pub async fn run() -> Result<()> {
                 (None, None) => None,
                 _ => bail!("provide both --tls-cert and --tls-key"),
             };
+            let scheduling = options
+                .path("--scheduling-config")
+                .map(|path| -> Result<mesh_scheduler::EnergyConfig> {
+                    let config: mesh_scheduler::EnergyConfig = serde_json::from_slice(
+                        &fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+                    )?;
+                    config.validate().map_err(anyhow::Error::msg)?;
+                    Ok(config)
+                })
+                .transpose()?;
             options.done()?;
             controller::start(controller::Options {
                 address,
@@ -104,6 +115,7 @@ pub async fn run() -> Result<()> {
                 artifact_store,
                 tls,
                 lease_secs,
+                scheduling,
             })
             .await
         }
@@ -337,10 +349,13 @@ fn artifact_json(descriptor: &ArtifactDescriptor) -> Value {
 fn scheduler(mut args: std::vec::IntoIter<String>) -> Result<()> {
     let command = args
         .next()
-        .context("expected scheduler simulate, compare, or evaluate")?;
+        .context("expected scheduler simulate, compare, evaluate, or energy-evaluate")?;
     ensure!(
-        matches!(command.as_str(), "simulate" | "compare" | "evaluate"),
-        "expected scheduler simulate, compare, or evaluate"
+        matches!(
+            command.as_str(),
+            "simulate" | "compare" | "evaluate" | "energy-evaluate"
+        ),
+        "expected scheduler simulate, compare, evaluate, or energy-evaluate"
     );
     let mut options = Options::parse(args, false)?;
     let seed = options.number("--seed", 7u64)?;
@@ -353,6 +368,23 @@ fn scheduler(mut args: std::vec::IntoIter<String>) -> Result<()> {
     let selected = options.take("--policy");
     let dataset_path = options.take("--dataset");
     options.done()?;
+    if command == "energy-evaluate" {
+        ensure!(
+            selected.is_none(),
+            "--policy is not used by energy-evaluate"
+        );
+        let dataset = match dataset_path.as_deref().unwrap_or("synthetic") {
+            "synthetic" => mesh_scheduler::EnergyDataset::synthetic(task_count, workload_seed),
+            path => serde_json::from_slice(
+                &fs::read(path).with_context(|| format!("reading energy dataset {path:?}"))?,
+            )?,
+        };
+        let reports = mesh_scheduler::evaluate_energy(&dataset).map_err(anyhow::Error::msg)?;
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &reports)?;
+        stdout.write_all(b"\n")?;
+        return Ok(());
+    }
     if command == "evaluate" {
         ensure!(
             selected.is_none(),
@@ -933,6 +965,7 @@ fn worker_json(worker: Worker) -> Value {
             "system_memory_bytes": caps.system_memory_bytes,
             "hardware": serde_json::from_slice::<Value>(&caps.inventory_json).ok(),
             "calibration": serde_json::from_slice::<Value>(&caps.calibration_json).ok(),
+            "telemetry": serde_json::from_slice::<Value>(&caps.telemetry_json).ok(),
             "cache": caps.cache.map(|cache| json!({
                 "capacity_bytes": cache.capacity_bytes, "used_bytes": cache.used_bytes,
                 "pinned_bytes": cache.pinned_bytes,

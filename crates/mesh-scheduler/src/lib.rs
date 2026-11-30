@@ -1,7 +1,17 @@
 //! Deterministic scheduling policies independent of controller orchestration.
 
 mod array;
+mod energy;
+mod energy_evaluation;
 mod evaluation;
+pub use energy::{
+    Admission, EnergyCandidate, EnergyConfig, EnergyDecision, EnergyPrediction, EnergyScheduler,
+    OptimizationMode, ResourcePolicy, UnknownTelemetryPolicy,
+};
+pub use energy_evaluation::{
+    EnergyAlternative, EnergyDataset, EnergyEvaluationReport, EnergyTrial, MeasuredEnergy,
+    evaluate_energy,
+};
 mod implementation;
 mod performance;
 mod policy;

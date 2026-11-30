@@ -64,6 +64,7 @@ pub struct Options {
     pub artifact_store: PathBuf,
     pub tls: Option<(PathBuf, PathBuf)>,
     pub lease_secs: u32,
+    pub scheduling: Option<mesh_scheduler::EnergyConfig>,
 }
 
 pub async fn start(options: Options) -> Result<()> {
@@ -77,11 +78,13 @@ pub async fn start(options: Options) -> Result<()> {
     );
     let database = options.database;
     let artifacts_path = options.artifact_store;
+    let scheduling = options.scheduling;
     let (store, artifacts) = tokio::task::spawn_blocking(move || {
-        Ok::<_, anyhow::Error>((
-            Store::open(&database)?,
-            ArtifactStore::open(artifacts_path, None)?,
-        ))
+        let mut store = Store::open(&database)?;
+        if let Some(config) = scheduling {
+            store.configure_energy(config).map_err(anyhow::Error::msg)?;
+        }
+        Ok::<_, anyhow::Error>((store, ArtifactStore::open(artifacts_path, None)?))
     })
     .await??;
     let service = Controller {
@@ -233,6 +236,7 @@ impl WorkerService for Controller {
             return Err(invalid("invalid worker name or capabilities"));
         }
         let worker_id = id.clone();
+        validate_telemetry(&caps.telemetry_json)?;
         let ttl = i64::from(self.ttl_ms);
         let cancel = self
             .db(move |store, now| {
@@ -253,6 +257,7 @@ impl WorkerService for Controller {
     async fn heartbeat(&self, request: Request<HeartbeatRequest>) -> Reply<Lease> {
         let request = authorize(request, &self.worker_token)?;
         validate_cache_inventory(request.cache.as_ref())?;
+        validate_telemetry(&request.telemetry_json)?;
         if request.known.len() > 2 * resources::MAX_SLOTS as usize
             || request.known.iter().any(|a| {
                 a.job_id == 0 || a.job_id > i64::MAX as u64 || !(1..=5).contains(&a.attempt)
@@ -265,7 +270,7 @@ impl WorkerService for Controller {
         let ttl = i64::from(self.ttl_ms);
         let cancel = self
             .db(move |store, now| {
-                store.heartbeat(
+                store.heartbeat_with_telemetry(
                     now,
                     ttl,
                     &worker_id,
@@ -273,6 +278,7 @@ impl WorkerService for Controller {
                     request.cache,
                     &request.known,
                     request.draining,
+                    request.telemetry_json,
                 )
             })
             .await?;
@@ -1075,6 +1081,20 @@ fn status(code: Code, message: &'static str) -> Status {
     Status::with_details(code, message, details.encode_to_vec().into())
 }
 
+fn validate_telemetry(bytes: &[u8]) -> Checked<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if bytes.len() > 64 * 1024 {
+        return Err(invalid("telemetry exceeds 64 KiB"));
+    }
+    let telemetry: mesh_hardware::Telemetry =
+        serde_json::from_slice(bytes).map_err(|_| invalid("invalid telemetry JSON"))?;
+    telemetry
+        .validate()
+        .map_err(|_| invalid("invalid telemetry readings"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1111,17 @@ mod tests {
             operator_token: Token("cd".repeat(32)),
             ttl_ms: 60_000,
         }
+    }
+
+    #[test]
+    fn runtime_telemetry_rejects_invalid_or_oversized_records_and_accepts_legacy_absence() {
+        assert!(validate_telemetry(&[]).is_ok());
+        assert!(validate_telemetry(b"{}").is_err());
+        assert!(validate_telemetry(&vec![b' '; 65 * 1024]).is_err());
+        let mut t = mesh_hardware::Telemetry::default();
+        assert!(validate_telemetry(&serde_json::to_vec(&t).unwrap()).is_ok());
+        t.cpu_utilization_percent = mesh_hardware::Reading::measured(101.0, "invalid counter");
+        assert!(validate_telemetry(&serde_json::to_vec(&t).unwrap()).is_err());
     }
 
     #[tokio::test]

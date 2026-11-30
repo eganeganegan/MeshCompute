@@ -54,6 +54,8 @@ message Capabilities {
   bytes inventory_json = 6;
   bytes calibration_json = 7;
   ArtifactCacheInventory cache = 8;
+  // Versioned mesh-hardware runtime telemetry; absent on legacy workers.
+  bytes telemetry_json = 9;
 }
 message ResourceCapacity {
   uint32 cpu_slots = 1;
@@ -108,6 +110,7 @@ message HeartbeatRequest {
   ArtifactCacheInventory cache = 2;
   repeated Attempt known = 3;
   bool draining = 4;
+  bytes telemetry_json = 5;
 }
 message AcquireRequest {
   WorkerCredentials credentials = 1;

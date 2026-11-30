@@ -8,9 +8,9 @@
 | `mesh-artifact` | Streaming SHA-256 artifact stores, bounded caches, manifests, and safe task staging. |
 | `mesh-backend` | Versioned native, container, portable Wasmtime, and feature-gated accelerator execution backends plus reference numerical workloads. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
-| `mesh-scheduler` | Deterministic heterogeneous scheduling policies, online performance prediction, controlled exploration, lazy job arrays, and simulation/evaluation. |
+| `mesh-scheduler` | Deterministic heterogeneous scheduling policies, online performance prediction, energy/thermal policy and sustained adaptation, controlled exploration, lazy job arrays, and simulation/evaluation. |
 | `mesh-workflow` | Versioned DAG specifications, expansion, durable native execution, provenance, recovery, and opt-in caching. |
-| `mesh-hardware` | Probe platform, CPU, memory, accelerators, executables, network, power, and thermal state. Run local calibration. |
+| `mesh-hardware` | Probe platform, CPU, memory, accelerators, executables, network, power, and thermal state. Collect versioned unprivileged runtime telemetry. Run local calibration. |
 | `mesh-worker` | Expose local discovery as a versioned JSON record through `mesh-worker inspect`. |
 
 ```mermaid
@@ -51,3 +51,5 @@ Start with independent batch tasks. Measure dispatch latency, throughput, contro
 See the [ADRs](docs/adr/README.md) and [benchmark plan](docs/benchmarks/README.md).
 The [scheduling design](docs/design/scheduling.md) defines policy inputs, mathematical assumptions, array bounds, and simulator metrics.
 The [performance-modeling design](docs/design/performance-modeling.md) defines versioned observations, online model fallbacks, uncertainty, exploration, and leakage-resistant evaluation.
+
+The [energy and thermal scheduling design](docs/design/energy-thermal-scheduling.md) defines opt-in live placement, explicit power-domain estimates, admission hysteresis, adaptive assignment batches, and physical measurement limits.

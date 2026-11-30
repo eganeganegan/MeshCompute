@@ -59,3 +59,51 @@ fn help_and_version_are_printed_on_stdout() {
         concat!("mesh-worker ", env!("CARGO_PKG_VERSION"), "\n")
     );
 }
+
+#[test]
+fn telemetry_stream_has_provenance_and_counter_warmup() {
+    let output = worker()
+        .args(["telemetry", "--interval-ms", "100", "--samples", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["cpu_utilization_percent"]["kind"], "unavailable");
+    assert!(records[1]["interval_ms"].as_u64().unwrap() >= 100);
+    for record in records {
+        assert_eq!(record["schema_version"], 1);
+        for key in [
+            "cpu_utilization_percent",
+            "gpu_utilization_percent",
+            "cpu_frequency_mhz",
+            "thermal_state",
+            "battery_percent",
+            "battery_state",
+            "power_source",
+            "power_watts",
+            "memory_pressure_percent",
+        ] {
+            assert!(record[key]["kind"].is_string());
+            assert!(record[key]["note"].is_string());
+        }
+    }
+}
+#[test]
+fn telemetry_rejects_unbounded_or_duplicate_options() {
+    for args in [
+        vec!["telemetry", "--samples", "0"],
+        vec!["telemetry", "--interval-ms", "0"],
+        vec!["telemetry", "--samples", "1", "--samples", "1"],
+    ] {
+        assert_eq!(worker().args(args).output().unwrap().status.code(), Some(2));
+    }
+}
