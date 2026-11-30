@@ -119,3 +119,21 @@ cargo test --locked --workspace
 The CI matrix is configured for Apple Silicon macOS, x86-64 Linux, and ARM64 Linux. See the [architecture](ARCHITECTURE.md), [contribution guide](CONTRIBUTING.md), and [security policy](SECURITY.md).
 
 MeshCompute is licensed under the [MIT License](LICENSE).
+
+## Distributed numerical computing
+
+Build capacity-weighted dense arrays and numerical algorithms on fixed worker groups:
+
+```sh
+cargo build --locked --release -p mesh-numerics
+python3 docs/benchmarks/numerics/run.py --binary target/release/mesh-numerics \
+  --suite validation --ranks 1 2 4 --reference \
+  --power-state recorded-local-condition --output /tmp/numerics.json
+```
+
+The reference check requires NumPy/SciPy. Library and executable builds do not.
+Use [the numerical contract](docs/design/distributed-numerics.md) for ownership,
+precision, SUMMA, iterative solvers and fail-stop behavior, and
+[the measurement guide](docs/benchmarks/numerics/README.md) for MPI, scaling and
+mixed-architecture runs. Metal private-buffer residency is optional and uses
+copied CPU staging; accelerator compute kernels are not part of this milestone.

@@ -7,6 +7,7 @@
 | `mesh` | Controller, SQLite state, worker daemon, subprocess execution, and operator CLI. |
 | `mesh-artifact` | Streaming SHA-256 artifact stores, bounded caches, manifests, and safe task staging. |
 | `mesh-collective` | Fixed worker groups, separate TCP/TLS control and bulk planes, portable tensors, CPU collectives, explicit device staging and fail-stop group semantics. |
+| `mesh-numerics` | Capacity-weighted dense arrays, explicit ownership/precision/residency, async CPU numerical algorithms and SUMMA/iterative solver entry point atop fixed groups. |
 | `mesh-backend` | Versioned native, container, portable Wasmtime, and feature-gated accelerator execution backends plus reference numerical workloads. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
 | `mesh-scheduler` | Deterministic heterogeneous scheduling policies, online performance prediction, energy/thermal policy and sustained adaptation, controlled exploration, lazy job arrays, and simulation/evaluation. |
@@ -54,3 +55,5 @@ The [scheduling design](docs/design/scheduling.md) defines policy inputs, mathem
 The [performance-modeling design](docs/design/performance-modeling.md) defines versioned observations, online model fallbacks, uncertainty, exploration, and leakage-resistant evaluation.
 
 The [energy and thermal scheduling design](docs/design/energy-thermal-scheduling.md) defines opt-in live placement, explicit power-domain estimates, admission hysteresis, adaptive assignment batches, and physical measurement limits.
+
+The [distributed numerical contract](docs/design/distributed-numerics.md) defines weighted block/tiled ownership, explicit redistribution, precision, staged accelerator residency and fail-stop operations. Numerical payloads use the collective data plane; controller RPC compatibility is unchanged.

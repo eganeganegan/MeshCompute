@@ -4,6 +4,10 @@
 
 ### Added
 
+- Distributed vectors, matrices and tensors with capacity-weighted block/tiled ownership, explicit redistribution and precision, host or copied Metal residency, and bounded asynchronous failure semantics.
+- CPU elementwise operations, reductions, norms, dot/matrix-vector products, rectangular SUMMA, transpose, CG/Jacobi solvers, deterministic Monte Carlo, direct N-body and histogram algorithms.
+- Reproducible numerical validation and strong/weak scaling, MPI/BLAS, staging and optimization experiments with measured data-plane traffic and explicit convergence/error reports.
+
 - Fixed worker groups, explicit rank/session admission, isolated communicators, asynchronous tagged point to point messages, finite deadlines, cancellation and group-wide failure termination.
 - Separate mutually authenticated TLS control and direct peer bulk planes, portable dense integer/floating tensors with explicit endianness, all eight CPU collectives, tree/ring/recursive doubling/domain hierarchy algorithms, and optional copied Metal private-memory staging.
 - Multi-process correctness/failure tests and reproducible latency, bandwidth, scaling, serialization, staging and Open MPI comparison harnesses, including mixed ARM64/x86-64 LAN verification.

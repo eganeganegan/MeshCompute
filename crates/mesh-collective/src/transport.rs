@@ -184,7 +184,8 @@ impl Cancellation {
     pub fn cancel(&self) {
         self.0.send_replace(true);
     }
-    async fn cancelled(&self) {
+    /// Wait until this cancellation token is set; shared by higher-level operations.
+    pub async fn cancelled(&self) {
         let mut rx = self.0.subscribe();
         loop {
             if *rx.borrow_and_update() {

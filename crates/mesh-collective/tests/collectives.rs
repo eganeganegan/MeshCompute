@@ -241,6 +241,12 @@ async fn asynchronous_tag_and_context_matching_and_large_duplex() {
             .unwrap();
             assert_eq!(values(&received), vec![(1 - rank) as f64; 256 * 1024]);
             a.execute(Operation::Barrier, vec![], &opts).await.unwrap();
+            let traffic = group.traffic();
+            assert!(traffic.sent_frames > 0 && traffic.received_frames > 0);
+            assert!(
+                traffic.sent_frame_bytes > large.bytes().len() as u64
+                    && traffic.received_frame_bytes > large.bytes().len() as u64
+            );
             group.close(&opts).await.unwrap();
         }));
     }
