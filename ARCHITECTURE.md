@@ -6,6 +6,7 @@
 | --- | --- |
 | `mesh` | Controller, SQLite state, worker daemon, subprocess execution, and operator CLI. |
 | `mesh-artifact` | Streaming SHA-256 artifact stores, bounded caches, manifests, and safe task staging. |
+| `mesh-collective` | Fixed worker groups, separate TCP/TLS control and bulk planes, portable tensors, CPU collectives, explicit device staging and fail-stop group semantics. |
 | `mesh-backend` | Versioned native, container, portable Wasmtime, and feature-gated accelerator execution backends plus reference numerical workloads. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
 | `mesh-scheduler` | Deterministic heterogeneous scheduling policies, online performance prediction, energy/thermal policy and sustained adaptation, controlled exploration, lazy job arrays, and simulation/evaluation. |
@@ -46,7 +47,7 @@ flowchart TD
 
 ### Performance envelope
 
-Start with independent batch tasks. Measure dispatch latency, throughput, controller contention, artifact transfer, and scheduling quality before adding complexity. Collective communication and distributed numerical workloads require topology and failure semantics distinct from independent task dispatch. Keep the collective data plane off controller RPC paths.
+Start with independent batch tasks. Measure dispatch latency, throughput, controller contention, artifact transfer, and scheduling quality before adding complexity. The [collective subsystem](docs/design/collectives.md) provides explicit fixed-membership communication with topology domains and whole-epoch abort. Its direct peer data plane stays off controller RPC paths. Automatic controller gang reservation and distributed workload orchestration remain future integration work.
 
 See the [ADRs](docs/adr/README.md) and [benchmark plan](docs/benchmarks/README.md).
 The [scheduling design](docs/design/scheduling.md) defines policy inputs, mathematical assumptions, array bounds, and simulator metrics.

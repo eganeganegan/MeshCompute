@@ -1,0 +1,361 @@
+//! Failure-aware, fixed-membership collectives over a separate TCP/TLS data plane.
+//! See docs/design/collectives.md for matching, numerical and failure contracts.
+mod algorithms;
+mod buffer;
+mod control;
+mod group;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod metal;
+mod transport;
+
+pub use algorithms::{Algorithm, Operation};
+use anyhow::{Result, ensure};
+pub use buffer::{
+    DType, DeviceStaging, Endian, Layout, Reduction, Tensor, require_staging_backend,
+};
+use control::{Control, Hello, Request};
+pub use group::{Group, Member, WIRE_VERSION};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
+};
+pub use transport::{Cancellation, Options, Security};
+use transport::{Failure, Writer, bounded, read_json, write_json};
+const MAX_FRAME: usize = buffer::MAX_TENSOR_BYTES + 2048;
+const MAILBOX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PENDING: usize = 256;
+
+struct Message {
+    source: usize,
+    class: u8,
+    context: u64,
+    sequence: u64,
+    tag: u64,
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+struct Mailbox {
+    pending: Mutex<VecDeque<Message>>,
+    changed: Notify,
+}
+struct Inner {
+    group: Group,
+    rank: usize,
+    peers: Vec<Option<Mutex<Writer>>>,
+    control: Control,
+    inbox: Arc<Mailbox>,
+    failure: Failure,
+    gate: Mutex<()>,
+    sequence: AtomicU64,
+    closing: Arc<AtomicBool>,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.failure.abort("last local group handle dropped");
+    }
+}
+#[derive(Clone)]
+pub struct WorkerGroup(Arc<Inner>);
+#[derive(Clone)]
+pub struct Communicator {
+    group: WorkerGroup,
+    context: u64,
+}
+impl WorkerGroup {
+    /// Join an immutable admitted manifest. Rank zero hosts the separate control
+    /// service. Every member must join before the deadline. TLS is mandatory off loopback.
+    pub async fn join(
+        group: Group,
+        worker_id: &str,
+        session: &str,
+        token: &str,
+        security: Option<Security>,
+        options: &Options,
+    ) -> Result<Self> {
+        group.validate()?;
+        transport::check_token(token)?;
+        let rank = group.rank(worker_id, session)?;
+        ensure!(
+            security.is_some()
+                || (group.control_address.ip().is_loopback()
+                    && group
+                        .members
+                        .iter()
+                        .all(|m| m.data_address.ip().is_loopback())),
+            "non-loopback collective endpoints require mutual TLS"
+        );
+        let failure = Failure::new();
+        let joined=bounded(&failure,options,async {
+            let listener=TcpListener::bind(group.members[rank].data_address).await?;
+            if rank==0 {
+                let control_listener=TcpListener::bind(group.control_address).await?;
+                tokio::spawn(control::coordinator(control_listener,group.clone(),token.into(),security.clone(),options.timeout,failure.clone()));
+            }
+            let control=Control::connect(&group,rank,token,&security,&failure).await?;
+            let digest=group.digest()?;
+            let accepting=async {
+                let mut sockets=vec![]; let mut ranks=std::collections::BTreeSet::new();
+                for _ in 0..rank {
+                    let mut stream=transport::accept(&listener,&security).await?;
+                    let hello: Hello=read_json(&mut stream).await?;
+                    ensure!(hello.digest==digest && transport::token_equal(&hello.token,token) && hello.rank<rank && ranks.insert(hello.rank),"peer admission rejected");
+                    write_json(&mut stream,&Hello{digest:digest.clone(),token:token.into(),rank}).await?;
+                    sockets.push((hello.rank,stream));
+                }
+                Ok::<_,anyhow::Error>(sockets)
+            };
+            let connecting=async {
+                let mut sockets=vec![];
+                for peer in rank+1..group.members.len() {
+                    let mut stream=transport::connect(group.members[peer].data_address,&security).await?;
+                    write_json(&mut stream,&Hello{digest:digest.clone(),token:token.into(),rank}).await?;
+                    let hello: Hello=read_json(&mut stream).await?;
+                    ensure!(hello.digest==digest && transport::token_equal(&hello.token,token) && hello.rank==peer,"peer identity mismatch");
+                    sockets.push((peer,stream));
+                }
+                Ok::<_,anyhow::Error>(sockets)
+            };
+            let (incoming,outgoing)=tokio::try_join!(accepting,connecting)?;
+            let inbox=Arc::new(Mailbox{pending:Mutex::new(VecDeque::new()),changed:Notify::new()});
+            let budget=Arc::new(Semaphore::new(MAILBOX_BYTES));
+            let closing=Arc::new(AtomicBool::new(false));
+            let mut peers: Vec<Option<Mutex<Writer>>>=(0..group.members.len()).map(|_|None).collect();
+            for (peer,stream) in incoming.into_iter().chain(outgoing) {
+                let (mut reader,writer)=tokio::io::split(stream); peers[peer]=Some(Mutex::new(writer));
+                let inbox=inbox.clone(); let budget=budget.clone(); let fail=failure.clone(); let closing=closing.clone();
+                tokio::spawn(async move {
+                    let reading=async {
+                        loop {
+                            let n=reader.read_u32().await? as usize;
+                            ensure!((25..=MAX_FRAME).contains(&n),"invalid data frame length");
+                            let permit=budget.clone().acquire_many_owned(n as u32).await?;
+                            let mut bytes=vec![0;n]; reader.read_exact(&mut bytes).await?;
+                            let class=bytes[0]; ensure!(class<=1,"invalid message class");
+                            let context=u64::from_be_bytes(bytes[1..9].try_into()?);
+                            let sequence=u64::from_be_bytes(bytes[9..17].try_into()?);
+                            let tag=u64::from_be_bytes(bytes[17..25].try_into()?);
+                            let mut pending=inbox.pending.lock().await;
+                            ensure!(pending.len()<MAX_PENDING,"unmatched message count exceeded");
+                            pending.push_back(Message{source:peer,class,context,sequence,tag,bytes,_permit:permit});
+                            drop(pending); inbox.changed.notify_waiters();
+                        }
+                        #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
+                    };
+                    tokio::select! { result=reading=>if let Err(error)=result {if !closing.load(Ordering::SeqCst) {fail.abort(format!("rank {peer} data disconnect/protocol error: {error}"));}}, _=fail.failed()=>{} }
+                });
+            }
+            Ok(Self(Arc::new(Inner{group,rank,peers,control,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing})))
+        }).await?;
+        // Admission also confirms that every rank established its bulk links.
+        joined
+            .communicator(0)
+            .execute(Operation::Barrier, vec![], options)
+            .await?;
+        Ok(joined)
+    }
+    pub fn rank(&self) -> usize {
+        self.0.rank
+    }
+    pub fn manifest(&self) -> &Group {
+        &self.0.group
+    }
+    pub fn size(&self) -> usize {
+        self.0.group.members.len()
+    }
+    /// Context IDs isolate user tags and collective traffic. Every rank must use
+    /// the same ID; v1 communicators contain the entire admitted group.
+    pub fn communicator(&self, context: u64) -> Communicator {
+        Communicator {
+            group: self.clone(),
+            context,
+        }
+    }
+    /// Collective graceful shutdown. All ranks must call this after their last operation.
+    pub async fn close(&self, options: &Options) -> Result<()> {
+        bounded(&self.0.failure, options, async {
+            let _gate = self.0.gate.lock().await;
+            ensure!(
+                !self.0.closing.swap(true, Ordering::SeqCst),
+                "group already closed"
+            );
+            let sequence = self.0.sequence.fetch_add(1, Ordering::SeqCst);
+            self.0.control.exchange(Request::Close { sequence }).await
+        })
+        .await
+    }
+    pub fn abort(&self, reason: impl Into<String>) {
+        self.0.failure.abort(reason);
+    }
+}
+impl Communicator {
+    pub fn rank(&self) -> usize {
+        self.group.rank()
+    }
+    pub fn size(&self) -> usize {
+        self.group.size()
+    }
+    pub async fn send(
+        &self,
+        destination: usize,
+        tag: u64,
+        tensor: &Tensor,
+        options: &Options,
+    ) -> Result<()> {
+        bounded(
+            &self.group.0.failure,
+            options,
+            self.transmit(destination, 0, 0, tag, tensor),
+        )
+        .await
+    }
+    pub async fn receive(&self, source: usize, tag: u64, options: &Options) -> Result<Tensor> {
+        bounded(
+            &self.group.0.failure,
+            options,
+            self.accept(source, 0, 0, tag),
+        )
+        .await
+    }
+    async fn transmit(
+        &self,
+        destination: usize,
+        class: u8,
+        sequence: u64,
+        tag: u64,
+        tensor: &Tensor,
+    ) -> Result<()> {
+        ensure!(
+            destination < self.size() && destination != self.rank(),
+            "peer rank must be a different group member"
+        );
+        ensure!(
+            !self.group.0.closing.load(Ordering::SeqCst),
+            "group is closed"
+        );
+        let encoded = tensor.encode()?;
+        let mut writer = self.group.0.peers[destination]
+            .as_ref()
+            .unwrap()
+            .lock()
+            .await;
+        writer.write_u32((25 + encoded.len()).try_into()?).await?;
+        writer.write_u8(class).await?;
+        writer.write_u64(self.context).await?;
+        writer.write_u64(sequence).await?;
+        writer.write_u64(tag).await?;
+        writer.write_all(&encoded).await?;
+        Ok(())
+    }
+    async fn accept(&self, source: usize, class: u8, sequence: u64, tag: u64) -> Result<Tensor> {
+        ensure!(
+            source < self.size() && source != self.rank(),
+            "peer rank must be a different group member"
+        );
+        ensure!(
+            !self.group.0.closing.load(Ordering::SeqCst),
+            "group is closed"
+        );
+        loop {
+            let changed = self.group.0.inbox.changed.notified();
+            // Register before inspecting the queue to avoid a lost notification.
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let mut pending = self.group.0.inbox.pending.lock().await;
+            if let Some(index) = pending.iter().position(|m| {
+                m.source == source
+                    && m.class == class
+                    && m.context == self.context
+                    && m.sequence == sequence
+                    && m.tag == tag
+            }) {
+                let message = pending.remove(index).unwrap();
+                return Tensor::decode(&message.bytes[25..]);
+            }
+            drop(pending);
+            changed.await;
+        }
+    }
+    pub async fn execute(
+        &self,
+        operation: Operation,
+        inputs: Vec<Tensor>,
+        options: &Options,
+    ) -> Result<Vec<Tensor>> {
+        bounded(&self.group.0.failure, options, async {
+            let _gate = self.group.0.gate.lock().await;
+            ensure!(
+                !self.group.0.closing.load(Ordering::SeqCst),
+                "group is closed"
+            );
+            let sequence = self.group.0.sequence.fetch_add(1, Ordering::SeqCst);
+            let layout = operation.validate(self.rank(), self.size(), &inputs)?;
+            let descriptor = serde_json::to_string(&(self.context, &operation, &layout))?;
+            self.group
+                .0
+                .control
+                .exchange(Request::Begin {
+                    sequence,
+                    descriptor,
+                })
+                .await?;
+            let expected_layout = layout;
+            let output = self.run(sequence, &operation, inputs).await?;
+            for tensor in &output {
+                ensure!(
+                    Some(tensor.layout()) == expected_layout.as_ref(),
+                    "collective result layout mismatch"
+                );
+            }
+            self.group
+                .0
+                .control
+                .exchange(Request::Finish { sequence })
+                .await?;
+            Ok(output)
+        })
+        .await
+    }
+    /// Synchronous backend staging belongs on a blocking executor. The caller
+    /// retains the device object; no GPU address is transmitted.
+    pub async fn all_reduce_device<D: DeviceStaging + Send + 'static>(
+        &self,
+        mut device: D,
+        op: Reduction,
+        algorithm: Algorithm,
+        options: &Options,
+    ) -> Result<D> {
+        bounded(&self.group.0.failure, options, async {
+            let (device_back, tensor) = tokio::task::spawn_blocking(move || {
+                let tensor = device.download()?;
+                Ok::<_, anyhow::Error>((device, tensor))
+            })
+            .await??;
+            device = device_back;
+            let mut result = self
+                .execute(
+                    Operation::AllReduce {
+                        reduction: op,
+                        algorithm,
+                    },
+                    vec![tensor],
+                    options,
+                )
+                .await?;
+            let tensor = result.remove(0);
+            tokio::task::spawn_blocking(move || {
+                device.upload(&tensor)?;
+                Ok(device)
+            })
+            .await?
+        })
+        .await
+    }
+}

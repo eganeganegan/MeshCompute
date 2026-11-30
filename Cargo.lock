@@ -950,6 +950,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-collective"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "metal",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "mesh-hardware"
 version = "0.1.0"
 dependencies = [
