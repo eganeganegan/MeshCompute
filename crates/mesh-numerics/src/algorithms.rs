@@ -634,9 +634,9 @@ impl NumericalContext {
         let start = pp.shards[self.rank()].origin[0];
         let mut acceleration = vec![0.0; local_positions.len()];
         let all: Vec<_> = (0..self.size()).collect();
-        for source in 0..self.size() {
-            let rows = pp.shards[source].shape[0];
-            let source_start = pp.shards[source].origin[0];
+        for (source, shard) in pp.shards.iter().enumerate() {
+            let rows = shard.shape[0];
+            let source_start = shard.origin[0];
             for first in (0..rows).step_by(self.tuning.chunk_elements.max(4) / 4) {
                 let count = (rows - first).min(self.tuning.chunk_elements.max(4) / 4);
                 let packed = if source == self.rank() {

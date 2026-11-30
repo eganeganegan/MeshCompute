@@ -216,11 +216,11 @@ impl NumericalContext {
                         .collect::<Vec<_>>(),
             "array belongs to a different group/epoch"
         );
-        for rank in 0..self.size() {
+        for (rank, capacity) in self.capacities.iter().enumerate() {
             let count = plan.local_elements(rank);
             ensure!(
-                count as u64 * precision.width() as u64 <= self.capacities[rank].memory_bytes
-                    && (count == 0 || self.capacities[rank].weight > 0.0),
+                count as u64 * precision.width() as u64 <= capacity.memory_bytes
+                    && (count == 0 || capacity.weight > 0.0),
                 "partition exceeds current worker admission"
             );
         }
