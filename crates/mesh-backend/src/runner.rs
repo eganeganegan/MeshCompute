@@ -30,13 +30,12 @@ impl Control {
 
     fn stop_process(&self) {
         let pid = self.process_group.load(Ordering::Acquire);
-        if let Ok(pid) = i32::try_from(pid)
-            && pid > 0
-        {
-            // SAFETY: Native jobs are spawned as process-group leaders. A
-            // negative PID targets that isolated group and its descendants.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
+        let Ok(pid @ 1..) = i32::try_from(pid) else {
+            return;
+        };
+        // SAFETY: Native jobs are spawned as process-group leaders. A
+        // negative PID targets that isolated group and its descendants.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
 }
 

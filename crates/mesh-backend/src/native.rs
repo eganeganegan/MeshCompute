@@ -255,8 +255,10 @@ impl ExecutionBackend for NativeBackend {
                 std::env::consts::ARCH
             )));
         }
-        if let Some(interpreter) = &target.interpreter
-            && !Path::new(interpreter).is_file()
+        if let Some(interpreter) = target
+            .interpreter
+            .as_deref()
+            .filter(|interpreter| !Path::new(interpreter).is_file())
         {
             return Err(BackendError::Incompatible(format!(
                 "ELF interpreter {interpreter:?} is not installed"
