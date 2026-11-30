@@ -90,3 +90,5 @@ python3 docs/benchmarks/energy_thermal.py --worker ./target/debug/mesh-worker \
 ```
 
 These short commands verify collection, replay and missing-instrument behavior. They are not sustained thermal experiments, calibrated energy measurements or evidence of policy superiority. The integration tests cover live CPU-reservation admission, streamed telemetry, thermal pause without cancellation, artifact/energy preference interaction and idempotent training. Hardware without instrumentation remains a named verification gap for energy/task and performance/watt.
+
+The [November 30 implementation validation record](energy-thermal-validation.md) identifies the verified source revision, both environments, exact checks and remaining physical-research gaps.
