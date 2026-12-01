@@ -198,7 +198,11 @@ if len(sys.argv) > 1 and sys.argv[1] == "--group":
     config = json.loads(Path(sys.argv[2]).read_text())["config"]
     rank = int(sys.argv[3])
     g = mesh.group(
-        config["manifest"], rank, token=config["token"], capacity=config["capacity"]
+        config["manifest"],
+        rank,
+        token=config["token"],
+        capacity=config["capacity"],
+        tls=config.get("tls"),
     )
     if rank == 0:
         with g.send_async(1, 4001, mesh.Tensor.floats([42])) as request:

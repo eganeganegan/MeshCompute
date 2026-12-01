@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Graceful collective close keeps rank zero alive until its coordinator sends every peer close reply, preventing disconnect failures in short-lived language clients.
+
 ### Added
 
 - Shared authenticated Rust client, optional PyO3 Python 1.0 package, Julia 1.0 package, versioned asynchronous C ABI and C++17 RAII wrappers for tasks, artifacts, workflows, communication and distributed arrays.

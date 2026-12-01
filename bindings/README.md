@@ -170,3 +170,17 @@ task-specific directory where Julia is unavailable.
 
 Benchmark commands and raw-result requirements are in the
 [binding benchmark guide](../docs/benchmarks/languages/README.md).
+
+For a physical ARM64 macOS Python / x86-64 Linux C++ TLS interoperability check,
+push and fast-forward the same clean revision on both hosts, build the libraries,
+install the local wheel, then run (use your own LAN addresses):
+
+```sh
+/tmp/mesh-bindings/bin/python bindings/tests/lan.py \
+  --remote anthony@mint-lan --remote-repo /home/anthony/MeshCompute-language-interfaces \
+  --local-ip 192.168.1.178 --remote-ip 192.168.1.38 --output /tmp/mesh-binding-lan.json
+```
+
+The harness reuses the collective certificate setup, creates private temporary
+credentials and removes them after the run. It tests messages and distributed
+transpose over mutual TLS; it is not a LAN throughput benchmark.

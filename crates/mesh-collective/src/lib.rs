@@ -77,6 +77,7 @@ struct Inner {
     rank: usize,
     peers: Vec<Option<Mutex<Writer>>>,
     control: Control,
+    coordinator: Option<Mutex<tokio::task::JoinHandle<()>>>,
     inbox: Arc<Mailbox>,
     failure: Failure,
     gate: Mutex<()>,
@@ -122,10 +123,10 @@ impl WorkerGroup {
         let failure = Failure::new();
         let joined=bounded(&failure,options,async {
             let listener=TcpListener::bind(group.members[rank].data_address).await?;
-            if rank==0 {
+            let coordinator = if rank==0 {
                 let control_listener=TcpListener::bind(group.control_address).await?;
-                tokio::spawn(control::coordinator(control_listener,group.clone(),token.into(),security.clone(),options.timeout,failure.clone()));
-            }
+                Some(Mutex::new(tokio::spawn(control::coordinator(control_listener,group.clone(),token.into(),security.clone(),options.timeout,failure.clone()))))
+            } else { None };
             let control=Control::connect(&group,rank,token,&security,&failure).await?;
             let digest=group.digest()?;
             let accepting=async {
@@ -181,7 +182,7 @@ impl WorkerGroup {
                     tokio::select! { result=reading=>if let Err(error)=result {if !closing.load(Ordering::SeqCst) {fail.abort(format!("rank {peer} data disconnect/protocol error: {error}"));}}, _=fail.failed()=>{} }
                 });
             }
-            let joined = Self(Arc::new(Inner{group,rank,peers,control,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing,traffic}));
+            let joined = Self(Arc::new(Inner{group,rank,peers,control,coordinator,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing,traffic}));
             // Keep confirmation inside the same total admission deadline.
             joined.communicator(0).execute(Operation::Barrier, vec![], options).await?;
             Ok(joined)
@@ -217,7 +218,13 @@ impl WorkerGroup {
                 "group already closed"
             );
             let sequence = self.0.sequence.fetch_add(1, Ordering::SeqCst);
-            self.0.control.exchange(Request::Close { sequence }).await
+            self.0.control.exchange(Request::Close { sequence }).await?;
+            // Rank zero owns the coordinator. Keep its runtime alive until every
+            // close reply has been sent, even if the caller exits immediately.
+            if let Some(coordinator) = &self.0.coordinator {
+                (&mut *coordinator.lock().await).await?;
+            }
+            Ok(())
         })
         .await
     }
