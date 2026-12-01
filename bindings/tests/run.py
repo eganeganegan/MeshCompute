@@ -209,9 +209,9 @@ def main():
                         "--cache-dir",
                         root / f"cache-{rank}",
                         "--cpu-slots",
-                        "4",
+                        "1",
                         "--max-concurrency",
-                        "4",
+                        "1",
                         "--no-benchmark",
                     ],
                     env,
@@ -224,6 +224,8 @@ try:
 except (m.ConnectionError,TimeoutError): sys.exit(75)
 """
             while True:
+                if any(child.poll() is not None for child in processes.children):
+                    raise RuntimeError("controller or worker exited during startup")
                 result = subprocess.run(
                     [args.python, "-c", probe],
                     env=env,
