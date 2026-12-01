@@ -21,6 +21,7 @@ use crate::{Token, authenticated, channel, controller, random, resources, rpc, w
 
 const DEFAULT_CONTROLLER: &str = "http://127.0.0.1:50051";
 const HELP: &str = "Usage:
+  mesh monitor --help  (runtime monitoring, JSON, administration, optional web/TUI)
   mesh controller start [--listen IP:PORT] [--db PATH] [--artifact-store PATH] [--lease-secs SECONDS]
       [--tls-cert PEM --tls-key PEM] [--scheduling-config PATH]
   mesh worker start [--controller URL] [--ca PEM] [--name NAME] [--identity PATH]
@@ -195,6 +196,7 @@ pub async fn run() -> Result<()> {
             options.done()?;
             worker::start(worker_options).await
         }
+        Some("monitor") => crate::monitor::run(args.collect()).await,
         Some("scheduler") => scheduler(args),
         Some("artifact") => artifact_command(args).await,
         Some("--version" | "-V") => {

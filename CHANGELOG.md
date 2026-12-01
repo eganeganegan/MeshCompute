@@ -4,6 +4,10 @@
 
 ### Added
 
+- Authenticated runtime monitoring and administration commands with JSON, bounded durable task traces, scheduler decisions, live fenced log prefixes, configurable retention and Prometheus export.
+- Optional Ratatui terminal and lightweight dark Axum/SSE dashboard with real worker telemetry, resource reservations, queue/history, timelines, local workflow DAGs, cache/network counters and explicit unavailable metrics.
+- Bounded structured runtime diagnostics and opt-in sampled OpenTelemetry task spans; default builds remain independent of UI and accelerator SDK dependencies.
+
 - Distributed vectors, matrices and tensors with capacity-weighted block/tiled ownership, explicit redistribution and precision, host or copied Metal residency, and bounded asynchronous failure semantics.
 - CPU elementwise operations, reductions, norms, dot/matrix-vector products, rectangular SUMMA, transpose, CG/Jacobi solvers, deterministic Monte Carlo, direct N-body and histogram algorithms.
 - Reproducible numerical validation and strong/weak scaling, MPI/BLAS, staging and optimization experiments with measured data-plane traffic and explicit convergence/error reports.

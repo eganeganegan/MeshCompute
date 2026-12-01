@@ -137,3 +137,7 @@ precision, SUMMA, iterative solvers and fail-stop behavior, and
 [the measurement guide](docs/benchmarks/numerics/README.md) for MPI, scaling and
 mixed-architecture runs. Metal private-buffer residency is optional and uses
 copied CPU staging; accelerator compute kernels are not part of this milestone.
+
+## Runtime monitoring
+
+Use `mesh monitor --help` for JSON cluster status, worker/resource inspection, queues, history, live logs, performance statistics, scheduler explanations and administration. Build `mesh` with `--features web,tui` for the lightweight dashboard (`mesh monitor web`) and Ratatui interface (`mesh monitor tui`). See [runtime monitoring](docs/design/runtime-monitoring.md) for authenticated access, metrics, optional OpenTelemetry, retention bounds and validation.

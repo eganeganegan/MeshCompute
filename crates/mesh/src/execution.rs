@@ -16,11 +16,14 @@ use tokio::{
 
 use crate::{MAX_LOG_BYTES, enforcement::Limits, resources::legacy_reservation};
 
+pub type LiveLogs = std::sync::Arc<std::sync::Mutex<JobLogs>>;
+
 pub async fn execute(
     task: AssignedTask,
     mut lease: watch::Receiver<Option<Deadline>>,
     cgroup_root: Option<PathBuf>,
     working_directory: Option<PathBuf>,
+    live: Option<LiveLogs>,
 ) -> ReportRequest {
     let started = Instant::now();
     let mut result = ResultSummary::default();
@@ -166,8 +169,8 @@ pub async fn execute(
                     {
                         let drain = async {
                             tokio::join!(
-                                capture(&mut stdout, &mut output),
-                                capture(&mut stderr, &mut errors)
+                                capture_live(&mut stdout, &mut output, live.clone(), true),
+                                capture_live(&mut stderr, &mut errors, live.clone(), false)
                             )
                         };
                         tokio::pin!(drain);
@@ -319,7 +322,17 @@ struct Capture {
     truncated: bool,
 }
 
+#[cfg(test)]
 async fn capture(reader: &mut (impl AsyncRead + Unpin), output: &mut Capture) -> io::Result<()> {
+    capture_live(reader, output, None, true).await
+}
+
+async fn capture_live(
+    reader: &mut (impl AsyncRead + Unpin),
+    output: &mut Capture,
+    live: Option<LiveLogs>,
+    stdout: bool,
+) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
         let count = reader.read(&mut buffer).await?;
@@ -328,7 +341,19 @@ async fn capture(reader: &mut (impl AsyncRead + Unpin), output: &mut Capture) ->
         }
         let retained = count.min(MAX_LOG_BYTES - output.bytes.len());
         output.bytes.extend_from_slice(&buffer[..retained]);
+        let newly_truncated = !output.truncated && retained < count;
         output.truncated |= retained < count;
+        if let Some(logs) = live.as_ref().filter(|_| retained > 0 || newly_truncated) {
+            if let Ok(mut logs) = logs.lock() {
+                if stdout {
+                    logs.stdout.extend_from_slice(&buffer[..retained]);
+                    logs.stdout_truncated = output.truncated;
+                } else {
+                    logs.stderr.extend_from_slice(&buffer[..retained]);
+                    logs.stderr_truncated = output.truncated;
+                }
+            }
+        }
     }
 }
 

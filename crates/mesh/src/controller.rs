@@ -126,14 +126,14 @@ pub async fn start(options: Options) -> Result<()> {
         loop {
             timer.tick().await;
             if let Err(error) = maintenance.db(|store, now| store.maintain(now)).await {
-                eprintln!("mesh controller: maintenance: {}", error.message());
+                tracing::warn!("mesh controller: maintenance: {}", error.message());
             }
             if tokio::time::Instant::now() >= garbage_at {
                 garbage_at += Duration::from_secs(300);
                 let artifacts = maintenance.artifacts.clone();
                 tokio::task::spawn_blocking(move || {
                     if let Err(error) = artifacts.collect_garbage() {
-                        eprintln!("mesh controller: artifact cleanup: {error}");
+                        tracing::warn!("mesh controller: artifact cleanup: {error}");
                     }
                 });
             }
@@ -216,6 +216,27 @@ impl Controller {
 
 #[tonic::async_trait]
 impl WorkerService for Controller {
+    async fn publish_logs(&self, request: Request<LiveLogUpdate>) -> Reply<Ack> {
+        let mut update = authorize(request, &self.worker_token)?;
+        let (id, session) = credentials(update.credentials.take())?;
+        let logs = update
+            .logs
+            .as_ref()
+            .ok_or_else(|| invalid("logs are required"))?;
+        if update.job_id == 0
+            || update.job_id > i64::MAX as u64
+            || !(1..=5).contains(&update.attempt)
+            || update.execution_id.len() != 16
+            || logs.stdout.len() > MAX_LOG_BYTES
+            || logs.stderr.len() > MAX_LOG_BYTES
+        {
+            return Err(invalid("invalid live logs"));
+        }
+        self.db(move |store, now| store.publish_logs(now, &id, &session, update))
+            .await?;
+        Ok(Response::new(Ack {}))
+    }
+
     async fn register(&self, request: Request<RegisterRequest>) -> Reply<Lease> {
         let request = authorize(request, &self.worker_token)?;
         let (id, session) = credentials(request.credentials)?;
@@ -447,9 +468,57 @@ impl WorkerService for Controller {
 
 #[tonic::async_trait]
 impl OperatorService for Controller {
+    async fn monitor(&self, request: Request<MonitorRequest>) -> Reply<MonitorResponse> {
+        let mut query = authorize(request, &self.operator_token)?;
+        if query.limit == 0 {
+            query.limit = 100;
+        }
+        if query.limit > 200
+            || query.job_id > i64::MAX as u64
+            || query.before_job_id > i64::MAX as u64
+            || query.after_event_id > i64::MAX as u64
+            || query.worker_id.len() > 128
+            || !crate::monitor::TOPICS.contains(&query.topic.as_str())
+            || (matches!(query.topic.as_str(), "trace" | "explain") && query.job_id == 0)
+        {
+            return Err(invalid("invalid monitoring query"));
+        }
+        let value = self.db(move |store, now| store.monitor(now, query)).await?;
+        let json = serde_json::to_vec(&value).map_err(internal)?;
+        if json.len() > 4 * 1024 * 1024 {
+            return Err(Status::resource_exhausted(
+                "monitoring response exceeds 4 MiB; reduce limit",
+            ));
+        }
+        Ok(Response::new(MonitorResponse { json }))
+    }
+
+    async fn configure_monitoring(
+        &self,
+        request: Request<MonitorConfiguration>,
+    ) -> Reply<MonitorResponse> {
+        let request = authorize(request, &self.operator_token)?;
+        if request.json.len() > 4096 {
+            return Err(invalid("monitoring config exceeds 4 KiB"));
+        }
+        let config: crate::monitor::Config = serde_json::from_slice(&request.json)
+            .map_err(|_| invalid("invalid monitoring config"))?;
+        config
+            .validate()
+            .map_err(|_| invalid("monitoring retention outside allowed bounds"))?;
+        let value = self
+            .db(move |store, now| store.configure_monitoring(now, config))
+            .await?;
+        tracing::info!(event="monitoring_configured", config=%value);
+        Ok(Response::new(MonitorResponse {
+            json: serde_json::to_vec(&value).map_err(internal)?,
+        }))
+    }
+
     async fn features(&self, request: Request<Ack>) -> Reply<ControllerFeatures> {
         authorize(request, &self.operator_token)?;
         Ok(Response::new(ControllerFeatures {
+            monitoring_protocol: 1,
             resource_protocol: 1,
             artifact_protocol: 1,
             recovery_protocol: 1,
@@ -542,7 +611,8 @@ impl OperatorService for Controller {
     async fn logs(&self, request: Request<JobRequest>) -> Reply<JobLogs> {
         let id = checked_id(authorize(request, &self.operator_token)?.job_id)?;
         Ok(Response::new(
-            self.db(move |store, now| store.logs(now, id)).await?,
+            self.db(move |store, now| store.monitored_logs(now, id))
+                .await?,
         ))
     }
 
@@ -858,7 +928,7 @@ fn artifact_error(error: std::io::Error) -> Status {
         std::io::ErrorKind::PermissionDenied => Code::PermissionDenied,
         _ => Code::Internal,
     };
-    eprintln!("mesh controller: artifact store: {error}");
+    tracing::warn!("mesh controller: artifact store: {error}");
     Status::new(code, error.to_string())
 }
 
@@ -1069,7 +1139,7 @@ fn invalid(message: &'static str) -> Status {
 }
 
 fn internal(error: impl std::fmt::Display) -> Status {
-    eprintln!("mesh controller: {error}");
+    tracing::warn!("mesh controller: {error}");
     status(Code::Internal, "controller operation failed")
 }
 
@@ -1111,6 +1181,88 @@ mod tests {
             operator_token: Token("cd".repeat(32)),
             ttl_ms: 60_000,
         }
+    }
+
+    #[tokio::test]
+    async fn monitoring_checks_roles_query_bounds_configuration_and_log_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = controller(directory.path());
+        let request = MonitorRequest {
+            topic: "status".into(),
+            limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            service
+                .monitor(authenticated(&service.worker_token, request.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+        let mut invalid = request.clone();
+        invalid.limit = 201;
+        assert_eq!(
+            service
+                .monitor(authenticated(&service.operator_token, invalid))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        let mut invalid = request.clone();
+        invalid.topic = "unknown".into();
+        assert_eq!(
+            service
+                .monitor(authenticated(&service.operator_token, invalid))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        let response = service
+            .monitor(authenticated(&service.operator_token, request))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.json).unwrap()["total_workers"],
+            0
+        );
+        assert_eq!(
+            service
+                .configure_monitoring(authenticated(
+                    &service.operator_token,
+                    MonitorConfiguration {
+                        json: br#"{"max_events":0,"log_jobs":0,"retention_ms":0}"#.to_vec()
+                    }
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        let update = LiveLogUpdate {
+            credentials: Some(WorkerCredentials {
+                key: vec![1; 32],
+                session: vec![2; 16],
+            }),
+            job_id: 1,
+            attempt: 1,
+            execution_id: vec![3; 16],
+            logs: Some(JobLogs {
+                stdout: vec![0; MAX_LOG_BYTES + 1],
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            service
+                .publish_logs(authenticated(&service.worker_token, update))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
     }
 
     #[test]

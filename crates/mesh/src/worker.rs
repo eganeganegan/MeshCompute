@@ -259,7 +259,7 @@ impl Worker {
             let cache = self.cache.clone();
             tokio::task::spawn_blocking(move || {
                 if let Err(error) = cache.collect_garbage() {
-                    eprintln!("mesh worker: artifact cleanup: {error}");
+                    tracing::warn!("mesh worker: artifact cleanup: {error}");
                 }
             });
         }
@@ -324,7 +324,7 @@ impl Worker {
                 ));
             }
             self.registered = true;
-            eprintln!("mesh worker: registered {}", lease.worker_id);
+            tracing::info!(event="worker_registered",worker_id=%lease.worker_id);
             lease
         };
 
@@ -726,6 +726,7 @@ fn transfer_failure(error: &anyhow::Error) -> FailureClass {
     }
 }
 
+#[tracing::instrument(skip_all, fields(job_id=task.job_id, attempt=task.attempt, execution_id=%hex::encode(&task.execution_id)))]
 async fn execute_assignment(
     mut task: AssignedTask,
     lease: watch::Receiver<Option<Deadline>>,
@@ -739,7 +740,16 @@ async fn execute_assignment(
     let inputs = task.inputs.clone();
     let outputs = task.outputs.clone();
     if inputs.is_empty() && outputs.is_empty() && task.checkpoint.is_none() {
-        return execution::execute(task, lease, cgroup_root, None).await;
+        return execute_monitored(
+            task,
+            lease,
+            cgroup_root,
+            None,
+            control,
+            credentials,
+            transfer.token.clone(),
+        )
+        .await;
     }
     if task.cancel_requested {
         return failed_report(
@@ -921,7 +931,15 @@ async fn execute_assignment(
         }
     };
     let execution_id = task.execution_id.clone();
-    let execute = execution::execute(task, lease.clone(), cgroup_root, Some(workdir));
+    let execute = execute_monitored(
+        task,
+        lease.clone(),
+        cgroup_root,
+        Some(workdir),
+        control.clone(),
+        credentials.clone(),
+        transfer.token.clone(),
+    );
     let mut report = if let Some(policy) = policy {
         let checkpoint = PublishCheckpointRequest {
             credentials,
@@ -1259,4 +1277,59 @@ fn identity_key(path: &Path) -> Result<[u8; 32]> {
             Err(error).with_context(|| format!("opening worker identity {}", path.display()))
         }
     }
+}
+
+// One latest prefix per active task, at most once per second. Reporting is best
+// effort and never shares the lease/heartbeat path or waits for a log consumer.
+#[allow(clippy::too_many_arguments)]
+async fn execute_monitored(
+    task: AssignedTask,
+    lease: watch::Receiver<Option<Deadline>>,
+    cgroup: Option<PathBuf>,
+    directory: Option<PathBuf>,
+    mut client: WorkerServiceClient<Channel>,
+    credentials: Option<WorkerCredentials>,
+    token: Token,
+) -> ReportRequest {
+    let live = Arc::new(std::sync::Mutex::new(JobLogs::default()));
+    let source = live.clone();
+    let request = LiveLogUpdate {
+        credentials,
+        job_id: task.job_id,
+        attempt: task.attempt,
+        execution_id: task.execution_id.clone(),
+        logs: None,
+    };
+    let publisher = tokio::spawn(async move {
+        let mut last = JobLogs::default();
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let logs = source.lock().ok().map(|l| l.clone()).unwrap_or_default();
+            if logs == last {
+                continue;
+            }
+            let mut update = request.clone();
+            update.logs = Some(logs.clone());
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                rpc(client.publish_logs(authenticated(&token, update))),
+            )
+            .await
+            {
+                Ok(Ok(_)) => last = logs,
+                Ok(Err(e)) if e.code() == Code::Unimplemented => break,
+                _ => {}
+            }
+        }
+    });
+    struct AbortOnDrop(JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _publisher = AbortOnDrop(publisher);
+    execution::execute(task, lease, cgroup, directory, Some(live)).await
 }
