@@ -42,6 +42,7 @@ def main():
     ):
         raise RuntimeError("both source checkouts must be clean")
     # Reuse the collective suite's certificate setup, not a second TLS implementation.
+    sys.dont_write_bytecode = True
     sys.path.insert(0, str(ROOT / "docs/benchmarks/collectives"))
     spec = importlib.util.spec_from_file_location(
         "collective_lan", ROOT / "docs/benchmarks/collectives/lan.py"

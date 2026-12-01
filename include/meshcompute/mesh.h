@@ -36,7 +36,8 @@ int32_t mesh_request_start_v1(uint64_t owner,const uint8_t *metadata,size_t meta
    Every returned buffer is independently owned and must be freed, including error buffers. */
 int32_t mesh_request_poll_v1(uint64_t request,uint32_t wait_ms,mesh_reply_v1 *reply,mesh_buffer_v1 *error);
 /* Ordinary request cancellation stops local waiting; accepted jobs require cancel_job.
-   Workflow cancellation is cooperative and explicitly cancels known remote jobs before return.
+   Workflow cancellation is cooperative; poll to completion to confirm that known
+   remote jobs reached terminal states.
    Cancelling/dropping a collective request aborts its group epoch. */
 int32_t mesh_request_cancel_v1(uint64_t request,mesh_buffer_v1 *error);
 /* Releasing a request drops local work; releasing a job's client never cancels that job.

@@ -102,6 +102,9 @@ Python/Julia/C/C++ ranks can communicate with each other over the existing group
 protocol. Submitting group ranks as independent jobs without sufficient available
 slots can time out; admission must be coordinated by the application.
 
+The v1 binding group exposes one user communicator over all members; dynamic
+subgroups, wildcard receives and membership changes require a new API/epoch.
+
 Messages have explicit source/destination and tag. Bulk bytes are separate from
 JSON metadata. Tensor layouts carry dtype and shape; bytes are canonical little
 endian. All signed/unsigned 8/16/32/64-bit integers and f32/f64 tensors are
