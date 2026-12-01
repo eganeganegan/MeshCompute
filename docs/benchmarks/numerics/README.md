@@ -6,6 +6,7 @@ The native `mesh-numerics` binary runs real processes over the collective transp
 local ownership uses independently measured workload-specific CPU capacities.
 `validate.py` checks outputs against NumPy/SciPy, measures error and validates true
 solver residuals. `analyze.py` computes speedups, efficiency, traffic and wait time.
+See the [measured results](RESULTS.md) and [verification evidence](VALIDATION.md).
 See [the numerical contract](../../design/distributed-numerics.md) for limitations.
 
 ## Reproduce

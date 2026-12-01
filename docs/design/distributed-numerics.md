@@ -95,8 +95,9 @@ can lose small updates when an output is stored in f32. Local GEMM iterates k in
 increasing order; overlap does not reorder its additions. Rank/partition changes
 and collective algorithms change summation order. No bitwise reproducibility is
 promised across those changes or architectures. Tests use explicit error bounds;
-Monte Carlo integer counts are rank-count independent. N-body accumulation and
-histograms use deterministic global source/bin order. There is no stochastic
+Monte Carlo uses f64 geometric tests and exact u64 counts independently of the
+array precision policy; its integer counts are rank-count independent. N-body
+accumulation and histograms use deterministic global source/bin order. There is no stochastic
 rounding, arbitrary precision, implicit dtype promotion or NaN ordering policy.
 
 ## Residency and asynchronous execution
