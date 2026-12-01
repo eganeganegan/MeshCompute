@@ -15,5 +15,6 @@
 | [0011. Unprivileged telemetry and conservative energy/thermal placement](0011-energy-thermal-scheduling.md) | Accepted |
 | [0012. Fixed groups and a separate collective transport](0012-fixed-groups-and-separate-collective-transport.md) | Accepted |
 | [0013. Explicit distributed numerical partitions and precision](0013-distributed-numerical-partitions.md) | Accepted |
+| [0014. Bounded runtime monitoring and optional operator interfaces](0014-bounded-runtime-monitoring.md) | Accepted |
 
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.

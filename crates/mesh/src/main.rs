@@ -3,6 +3,8 @@ mod cli;
 mod controller;
 mod enforcement;
 mod execution;
+mod monitor;
+mod observability;
 mod resources;
 mod store;
 mod worker;
@@ -25,6 +27,13 @@ const RPC_TIMEOUT: Duration = Duration::from_millis(900);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    let _telemetry = match observability::init() {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("mesh: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     match cli::run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
