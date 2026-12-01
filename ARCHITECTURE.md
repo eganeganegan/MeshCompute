@@ -5,6 +5,9 @@
 | Component | Responsibility |
 | --- | --- |
 | `mesh` | Controller, SQLite state, worker daemon, subprocess execution, and operator CLI. |
+| `mesh-client` | Shared authenticated operator RPCs, artifact transfers and resumable client-side distributed workflow driving; no worker placement policy. |
+| `mesh-ffi` | Asynchronous C ABI v1 and shared handle engine for tasks, communication and numerical arrays; called by Julia/C/C++ and PyO3. |
+| `mesh-python` | Optional abi3 PyO3 extension for the Python package; disabled in default SDK-free builds. |
 | `mesh-artifact` | Streaming SHA-256 artifact stores, bounded caches, manifests, and safe task staging. |
 | `mesh-collective` | Fixed worker groups, separate TCP/TLS control and bulk planes, portable tensors, CPU collectives, explicit device staging and fail-stop group semantics. |
 | `mesh-numerics` | Capacity-weighted dense arrays, explicit ownership/precision/residency, async CPU numerical algorithms and SUMMA/iterative solver entry point atop fixed groups. |
@@ -44,7 +47,7 @@ flowchart TD
 - The artifact, cache, portable Wasm backend, Metal reference backend, and local durable workflow portions are implemented; distributed backend-bundle transport and controller workflow orchestration remain planned.
 - Workflow definitions should capture dependency edges, input digests, backend constraints, seed and parameters where applicable, and environment provenance. Track the selected backend and toolchain for each attempt. Numerical agreement across backends requires explicit tolerances and validation.
 - Expand current worker and operator authentication with managed enrollment and credential rotation. Keep future artifact access within explicit trust boundaries. Define execution isolation requirements for each new backend.
-- Keep PyO3, C ABI, and Axum interfaces downstream of a stable client API. Build the TypeScript monitoring interface once identifiers, state transitions, and telemetry semantics are stable.
+- Python/PyO3 and Julia/C/C++ interfaces share the Rust client and request engine. The [language contract](docs/design/language-interfaces.md) defines explicit deployment, ABI ownership, async cancellation and client-driven workflow recovery. Controller-owned workflow orchestration remains planned.
 
 ### Performance envelope
 

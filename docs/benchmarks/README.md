@@ -129,3 +129,9 @@ See [energy, thermal and responsiveness evaluation](energy-thermal.md) for contr
 ## Collective communication
 
 See the [collective benchmark and validation guide](collectives/README.md) for CPU algorithms, Open MPI comparisons, Metal staging, failure checks and mixed ARM64/x86-64 TLS LAN runs.
+
+## Language bindings
+
+See the [binding overhead guide](languages/README.md) for reproducible local
+Rust/C++/PyO3/Julia measurements, payload size sensitivity, ownership copies and
+cooperative polling costs. These measure API boundaries rather than network speedup.

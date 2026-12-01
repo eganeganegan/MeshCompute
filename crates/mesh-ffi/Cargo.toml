@@ -1,0 +1,25 @@
+[package]
+name = "mesh-ffi"
+description = "Versioned asynchronous C ABI for MeshCompute clients, collectives and arrays"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[lib]
+name = "meshffi"
+crate-type = ["cdylib", "rlib"]
+[features]
+default = []
+metal = ["mesh-numerics/metal"]
+[dependencies]
+anyhow = "1"
+tempfile = "3"
+futures-util = "0.3"
+mesh-client = { path = "../mesh-client", version = "0.1.0" }
+mesh-collective = { path = "../mesh-collective", version = "0.1.0" }
+mesh-numerics = { path = "../mesh-numerics", version = "0.1.0" }
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+tokio.workspace = true
+[lints]
+workspace = true

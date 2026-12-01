@@ -1107,8 +1107,8 @@ mod tests {
             artifact_bytes_sent: Arc::new(AtomicU64::new(0)),
             artifact_bytes_received: Arc::new(AtomicU64::new(0)),
             database_slot: Arc::new(Semaphore::new(1)),
-            worker_token: Token("ab".repeat(32)),
-            operator_token: Token("cd".repeat(32)),
+            worker_token: Token::parse(&"ab".repeat(32)).unwrap(),
+            operator_token: Token::parse(&"cd".repeat(32)).unwrap(),
             ttl_ms: 60_000,
         }
     }

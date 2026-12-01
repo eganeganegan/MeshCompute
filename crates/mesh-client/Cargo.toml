@@ -1,0 +1,26 @@
+[package]
+name = "mesh-client"
+description = "Shared asynchronous runtime client and language interface contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.3"
+hex = "0.4"
+libc.workspace = true
+mesh-artifact = { path = "../mesh-artifact", version = "0.1.0" }
+mesh-protocol = { path = "../mesh-protocol", version = "0.1.0" }
+mesh-workflow = { path = "../mesh-workflow", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tokio-stream = "0.1"
+tonic.workspace = true
+
+[lints]
+workspace = true

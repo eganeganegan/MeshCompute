@@ -4,6 +4,9 @@
 
 ### Added
 
+- Shared authenticated Rust client, optional PyO3 Python 1.0 package, Julia 1.0 package, versioned asynchronous C ABI and C++17 RAII wrappers for tasks, artifacts, workflows, communication and distributed arrays.
+- Explicit hash-verified Python/Julia deployments, ordered maps/job arrays, resumable client-driven DAGs, cross-language failure/ownership tests and binding overhead benchmarks.
+
 - Distributed vectors, matrices and tensors with capacity-weighted block/tiled ownership, explicit redistribution and precision, host or copied Metal residency, and bounded asynchronous failure semantics.
 - CPU elementwise operations, reductions, norms, dot/matrix-vector products, rectangular SUMMA, transpose, CG/Jacobi solvers, deterministic Monte Carlo, direct N-body and histogram algorithms.
 - Reproducible numerical validation and strong/weak scaling, MPI/BLAS, staging and optimization experiments with measured data-plane traffic and explicit convergence/error reports.

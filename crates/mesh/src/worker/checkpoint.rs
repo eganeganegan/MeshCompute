@@ -179,7 +179,7 @@ mod tests {
         let transfer = Transfer {
             cache,
             artifacts: ArtifactServiceClient::new(transport),
-            token: Token("ab".repeat(32)),
+            token: Token::parse(&"ab".repeat(32)).unwrap(),
             compression: mesh_artifact::Compression::None,
             activity: Arc::default(),
         };

@@ -137,3 +137,7 @@ precision, SUMMA, iterative solvers and fail-stop behavior, and
 [the measurement guide](docs/benchmarks/numerics/README.md) for MPI, scaling and
 mixed-architecture runs. Metal private-buffer residency is optional and uses
 copied CPU staging; accelerator compute kernels are not part of this milestone.
+
+## Language interfaces
+
+[Python, Julia, C and C++ installation and examples](bindings/README.md) provide authenticated cluster clients, asynchronous tasks, artifacts, explicit deployments, resumable distributed workflows and collective numerical arrays. See the [compatibility and ownership contract](docs/design/language-interfaces.md).
