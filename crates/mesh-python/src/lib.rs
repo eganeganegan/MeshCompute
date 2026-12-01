@@ -11,7 +11,23 @@ mod python {
         engine::ABI_VERSION
     }
     #[pyfunction]
-    fn start(py: Python<'_>, owner: u64, metadata: Vec<u8>, data: Vec<u8>) -> PyResult<u64> {
+    fn start(
+        py: Python<'_>,
+        owner: u64,
+        metadata: &Bound<'_, PyBytes>,
+        data: &Bound<'_, PyBytes>,
+    ) -> PyResult<u64> {
+        let metadata = metadata.as_bytes();
+        let data = data.as_bytes();
+        if metadata.len() > engine::MAX_METADATA || data.len() > engine::MAX_DATA {
+            return Err(exception(engine::Error::new(
+                2,
+                "request exceeds metadata/data limit",
+            )));
+        }
+        // Copy contiguous bytes once rather than extracting a Python sequence element by element.
+        let metadata = metadata.to_vec();
+        let data = data.to_vec();
         py.allow_threads(move || engine::start(owner, &metadata, data))
             .map_err(exception)
     }
