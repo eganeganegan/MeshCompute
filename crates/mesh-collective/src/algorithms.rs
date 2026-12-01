@@ -231,7 +231,7 @@ impl Communicator {
         let actual = |r: usize| members[(r + root_index) % n];
         let mut mask = 1;
         while mask < n {
-            if relative % (2 * mask) == 0 {
+            if relative.is_multiple_of(2 * mask) {
                 if relative + mask < n {
                     let rhs = self
                         .get(actual(relative + mask), sequence, phase + mask as u64)

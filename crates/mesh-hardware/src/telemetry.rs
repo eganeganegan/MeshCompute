@@ -182,13 +182,13 @@ impl TelemetrySampler {
             .unwrap_or_default()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-        if let (Some(previous), Some(current)) = (self.previous_cpu, cpu) {
-            if let Some(percent) = cpu_percent(previous, current) {
-                report.cpu_utilization_percent = Reading::measured(
-                    percent,
-                    "OS CPU time counter delta (idle includes iowait on Linux)",
-                );
-            }
+        if let (Some(previous), Some(current)) = (self.previous_cpu, cpu)
+            && let Some(percent) = cpu_percent(previous, current)
+        {
+            report.cpu_utilization_percent = Reading::measured(
+                percent,
+                "OS CPU time counter delta (idle includes iowait on Linux)",
+            );
         }
         self.previous_cpu = cpu;
         self.previous_at = Some(now);

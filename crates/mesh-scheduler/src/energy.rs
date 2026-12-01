@@ -248,15 +248,13 @@ impl EnergyScheduler {
         let key = (worker.to_owned(), class.to_owned());
         if !self.history.contains_key(&key)
             && self.history.len() >= self.config.maximum_history_keys
-        {
-            if let Some(key) = self
+            && let Some(key) = self
                 .history
                 .iter()
                 .min_by_key(|(key, s)| (s.updated_at, *key))
                 .map(|(k, _)| k.clone())
-            {
-                self.history.remove(&key);
-            }
+        {
+            self.history.remove(&key);
         }
         let value = execution_ms as f64;
         let s = self.history.entry(key).or_insert(Sustained {
@@ -460,15 +458,13 @@ impl EnergyScheduler {
                 let key = (c.worker_id.clone(), class.to_owned());
                 if !self.batches.contains_key(&key)
                     && self.batches.len() >= self.config.maximum_history_keys
-                {
-                    if let Some(key) = self
+                    && let Some(key) = self
                         .batches
                         .iter()
                         .min_by_key(|(key, b)| (b.changed_at, *key))
                         .map(|(k, _)| k.clone())
-                    {
-                        self.batches.remove(&key);
-                    }
+                {
+                    self.batches.remove(&key);
                 }
                 let batch = self.batches.entry(key).or_insert(Batch {
                     size: d.recommended_batch_size,
@@ -551,24 +547,22 @@ impl EnergyScheduler {
                 .then_with(|| a.worker_id.cmp(&b.worker_id))
         })?;
         let mut selected = best.1.clone();
-        if let Some(previous) = self.choices.get(class) {
-            if previous.worker != selected.worker_id {
-                if let Some(old) = choices.iter().find(|(c, _)| c.worker_id == previous.worker) {
-                    let old_score = score(old.0, &old.1);
-                    let best_score = score(best.0, &best.1);
-                    let improvement = if old_score.is_finite() && old_score > 0.0 {
-                        100.0 * (old_score - best_score) / old_score
-                    } else {
-                        100.0
-                    };
-                    if now.saturating_sub(previous.changed_at)
-                        < self.config.minimum_decision_interval_ms
-                        || improvement < self.config.switch_improvement_percent
-                    {
-                        selected = old.1.clone();
-                        selected.retained_by_hysteresis = true;
-                    }
-                }
+        if let Some(previous) = self.choices.get(class)
+            && previous.worker != selected.worker_id
+            && let Some(old) = choices.iter().find(|(c, _)| c.worker_id == previous.worker)
+        {
+            let old_score = score(old.0, &old.1);
+            let best_score = score(best.0, &best.1);
+            let improvement = if old_score.is_finite() && old_score > 0.0 {
+                100.0 * (old_score - best_score) / old_score
+            } else {
+                100.0
+            };
+            if now.saturating_sub(previous.changed_at) < self.config.minimum_decision_interval_ms
+                || improvement < self.config.switch_improvement_percent
+            {
+                selected = old.1.clone();
+                selected.retained_by_hysteresis = true;
             }
         }
         if !self.choices.contains_key(class)

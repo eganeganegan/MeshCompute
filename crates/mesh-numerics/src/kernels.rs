@@ -81,7 +81,9 @@ pub fn nbody(
     stop: &AtomicBool,
 ) -> Result<Vec<f64>> {
     ensure!(
-        targets.len() % 3 == 0 && sources.len() % 4 == 0 && acceleration.len() == targets.len(),
+        targets.len().is_multiple_of(3)
+            && sources.len().is_multiple_of(4)
+            && acceleration.len() == targets.len(),
         "N-body buffer shape mismatch"
     );
     let NBodyParameters {
@@ -90,9 +92,9 @@ pub fn nbody(
         g,
         epsilon,
     } = parameters;
-    for (i, target) in targets.chunks_exact(3).enumerate() {
+    for (i, target) in targets.as_chunks::<3>().0.iter().enumerate() {
         check_stop(stop)?;
-        for (j, source) in sources.chunks_exact(4).enumerate() {
+        for (j, source) in sources.as_chunks::<4>().0.iter().enumerate() {
             if target_start + i == source_start + j {
                 continue;
             }

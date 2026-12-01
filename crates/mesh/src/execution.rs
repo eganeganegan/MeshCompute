@@ -343,15 +343,15 @@ async fn capture_live(
         output.bytes.extend_from_slice(&buffer[..retained]);
         let newly_truncated = !output.truncated && retained < count;
         output.truncated |= retained < count;
-        if let Some(logs) = live.as_ref().filter(|_| retained > 0 || newly_truncated) {
-            if let Ok(mut logs) = logs.lock() {
-                if stdout {
-                    logs.stdout.extend_from_slice(&buffer[..retained]);
-                    logs.stdout_truncated = output.truncated;
-                } else {
-                    logs.stderr.extend_from_slice(&buffer[..retained]);
-                    logs.stderr_truncated = output.truncated;
-                }
+        if let Some(logs) = live.as_ref().filter(|_| retained > 0 || newly_truncated)
+            && let Ok(mut logs) = logs.lock()
+        {
+            if stdout {
+                logs.stdout.extend_from_slice(&buffer[..retained]);
+                logs.stdout_truncated = output.truncated;
+            } else {
+                logs.stderr.extend_from_slice(&buffer[..retained]);
+                logs.stderr_truncated = output.truncated;
             }
         }
     }

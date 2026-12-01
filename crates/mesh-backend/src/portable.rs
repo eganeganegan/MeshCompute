@@ -37,7 +37,7 @@ impl ExecutionBackend for WasmtimeBackend {
         BackendCapabilities {
             abi_version: BACKEND_ABI_VERSION,
             backend: BackendKind::Wasmtime,
-            backend_version: "wasmtime-28".into(),
+            backend_version: "wasmtime-36".into(),
             available: true,
             reason_unavailable: None,
             os: std::env::consts::OS.into(),
@@ -192,6 +192,13 @@ fn run_wasm(
     store.set_epoch_deadline(1);
 
     let done = Arc::new(AtomicBool::new(false));
+    struct Done(Arc<AtomicBool>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _done = Done(done.clone());
     let interrupter_done = done.clone();
     let interrupter_engine = engine.clone();
     let interrupter_control = control.clone();
@@ -426,5 +433,66 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn infinite_loop_and_memory_growth_are_bounded() {
+        for (code, fuel, expected) in [
+            (
+                "(loop $forever (br $forever)) (i32.const 0)",
+                Some(10_000),
+                ExecutionState::Failed,
+            ),
+            (
+                "(loop $forever (br $forever)) (i32.const 0)",
+                None,
+                ExecutionState::Failed,
+            ),
+            (
+                "(if (result i32) (i32.eq (memory.grow (i32.const 1)) (i32.const -1)) (then (i32.const 0)) (else (i32.const 99999)))",
+                Some(100_000),
+                ExecutionState::Succeeded,
+            ),
+        ] {
+            let backend = WasmtimeBackend::new();
+            let module = wat::parse_str(format!("(module (memory (export \"memory\") 1) (func (export \"mesh_compute\") (param i32 i32 i32 i32) (result i32) {code}))")).unwrap();
+            let prepared = backend
+                .prepare(PrepareRequest {
+                    implementation: implementation(),
+                    artifact: Artifact::new("wasm-mesh-v1", module),
+                })
+                .unwrap();
+            let id = backend
+                .execute(ExecutionRequest {
+                    prepared,
+                    input: Arc::from(&b""[..]),
+                    arguments: vec![],
+                    environment: BTreeMap::new(),
+                    working_directory: None,
+                    filesystem: vec![],
+                    limits: ExecutionLimits {
+                        memory_bytes: 64 * 1024,
+                        max_output_bytes: 16,
+                        fuel,
+                        wall_time: Duration::from_millis(100),
+                    },
+                    determinism: Default::default(),
+                })
+                .unwrap();
+            let started = Instant::now();
+            loop {
+                match backend.collect(id) {
+                    Ok(result) => {
+                        assert_eq!(result.state, expected);
+                        break;
+                    }
+                    Err(BackendError::StillRunning) => {
+                        assert!(started.elapsed() < Duration::from_secs(5));
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
     }
 }

@@ -21,7 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror = "2"
 tempfile = "3"
-wasmtime = { version = "28", optional = true, default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "36.0.21", optional = true, default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = { version = "0.31", optional = true }

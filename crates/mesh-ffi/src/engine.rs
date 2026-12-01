@@ -193,10 +193,10 @@ impl AbortGroup {
 }
 impl Drop for AbortGroup {
     fn drop(&mut self) {
-        if !self.done {
-            if let Some(g) = &self.group {
-                g.worker.abort("language operation failed or was cancelled");
-            }
+        if !self.done
+            && let Some(g) = &self.group
+        {
+            g.worker.abort("language operation failed or was cancelled");
         }
     }
 }
@@ -210,18 +210,17 @@ pub(crate) struct Pending {
 }
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Ok(a) = self.abort.lock() {
-            if let Some(a) = a.as_ref() {
-                a.abort();
-            }
+        if let Ok(a) = self.abort.lock()
+            && let Some(a) = a.as_ref()
+        {
+            a.abort();
         }
-        if !self.delivered.load(Ordering::Acquire) {
-            if let Ok(r) = self.result.lock() {
-                if let Some(Ok(reply)) = r.as_ref() {
-                    for id in &reply.created {
-                        let _ = release(*id);
-                    }
-                }
+        if !self.delivered.load(Ordering::Acquire)
+            && let Ok(r) = self.result.lock()
+            && let Some(Ok(reply)) = r.as_ref()
+        {
+            for id in &reply.created {
+                let _ = release(*id);
             }
         }
     }

@@ -108,8 +108,10 @@ impl Tensor {
         ensure!(self.layout.dtype == DType::F64, "expected f64");
         Ok(self
             .bytes
-            .chunks_exact(8)
-            .map(|x| f64::from_le_bytes(x.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|x| f64::from_le_bytes(*x))
             .collect())
     }
     pub(crate) fn flat_slice(&self, start: usize, end: usize) -> Result<Self> {

@@ -23,22 +23,23 @@ use mesh_protocol::v1::{
     *,
 };
 use prost::Message;
-use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, mpsc},
 };
 use tokio_stream::{
-    Stream,
+    Stream, StreamExt,
     wrappers::{ReceiverStream, TcpListenerStream},
 };
 use tonic::{
     Code, Request, Response, Status,
-    transport::{Identity, Server, ServerTlsConfig},
+    transport::{Certificate, Identity, Server, ServerTlsConfig},
 };
 
 use crate::{
-    MAX_LOG_BYTES, Token, resources, shutdown,
+    MAX_LOG_BYTES, Token, resources,
+    security::{Permission, Security},
+    shutdown,
     store::{Error, LeaseState, Store},
     worker_id,
 };
@@ -53,9 +54,14 @@ struct Controller {
     artifact_bytes_sent: Arc<AtomicU64>,
     artifact_bytes_received: Arc<AtomicU64>,
     database_slot: Arc<Semaphore>,
+    #[cfg(test)]
     worker_token: Token,
+    #[cfg(test)]
     operator_token: Token,
     ttl_ms: u32,
+    security: Security,
+    transfers: Arc<Semaphore>,
+    max_artifact_bytes: u64,
 }
 
 pub struct Options {
@@ -64,18 +70,43 @@ pub struct Options {
     pub artifact_store: PathBuf,
     pub tls: Option<(PathBuf, PathBuf)>,
     pub lease_secs: u32,
+    pub client_ca: Option<PathBuf>,
+    pub security_policy: Option<PathBuf>,
+    pub artifact_quota: u64,
+    pub max_artifact_bytes: u64,
     pub scheduling: Option<mesh_scheduler::EnergyConfig>,
 }
 
 pub async fn start(options: Options) -> Result<()> {
     use std::io::Write;
 
-    let worker_token = Token::from_env("MESH_WORKER_TOKEN")?;
-    let operator_token = Token::from_env("MESH_OPERATOR_TOKEN")?;
     anyhow::ensure!(
-        worker_token != operator_token,
-        "operator and worker tokens must differ"
+        options.address.ip().is_loopback()
+            || (options.tls.is_some()
+                && options.client_ca.is_some()
+                && options.security_policy.is_some()),
+        "remote listening requires TLS, --client-ca, and --security-policy"
     );
+    anyhow::ensure!(
+        options.client_ca.is_none() || options.tls.is_some(),
+        "--client-ca requires TLS"
+    );
+    anyhow::ensure!(
+        options.artifact_quota > 0
+            && options.max_artifact_bytes > 0
+            && options.max_artifact_bytes <= options.artifact_quota,
+        "artifact limits must be positive and max artifact must fit quota"
+    );
+    let (security, reloader) = if let Some(path) = options.security_policy {
+        let (security, reloader) = Security::managed(path).await?;
+        (security, Some(reloader))
+    } else {
+        let worker = Token::from_env("MESH_WORKER_TOKEN")?;
+        let operator = Token::from_env("MESH_OPERATOR_TOKEN")?;
+        anyhow::ensure!(worker != operator, "operator and worker tokens must differ");
+        (Security::legacy(&worker, &operator), None)
+    };
+    let quota = options.artifact_quota;
     let database = options.database;
     let artifacts_path = options.artifact_store;
     let scheduling = options.scheduling;
@@ -84,7 +115,7 @@ pub async fn start(options: Options) -> Result<()> {
         if let Some(config) = scheduling {
             store.configure_energy(config).map_err(anyhow::Error::msg)?;
         }
-        Ok::<_, anyhow::Error>((store, ArtifactStore::open(artifacts_path, None)?))
+        Ok::<_, anyhow::Error>((store, ArtifactStore::open_durable(artifacts_path, quota)?))
     })
     .await??;
     let service = Controller {
@@ -93,17 +124,37 @@ pub async fn start(options: Options) -> Result<()> {
         artifact_bytes_sent: Arc::new(AtomicU64::new(0)),
         artifact_bytes_received: Arc::new(AtomicU64::new(0)),
         database_slot: Arc::new(Semaphore::new(1)),
-        worker_token,
-        operator_token,
+        #[cfg(test)]
+        worker_token: Token::parse(&"ab".repeat(32))?,
+        #[cfg(test)]
+        operator_token: Token::parse(&"cd".repeat(32))?,
+        security: security.clone(),
+        transfers: Arc::new(Semaphore::new(8)),
+        max_artifact_bytes: options.max_artifact_bytes,
         ttl_ms: options.lease_secs * 1000,
     };
 
     service.db(Store::maintain).await?;
 
-    let mut server = Server::builder().concurrency_limit_per_connection(16);
+    let mut server = Server::builder()
+        .concurrency_limit_per_connection(16)
+        .max_concurrent_streams(16)
+        .http2_max_header_list_size(16 * 1024)
+        .timeout(Duration::from_secs(30))
+        .http2_keepalive_interval(Some(Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(5)));
     let scheme = if let Some((cert, key)) = options.tls {
-        let identity = Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
-        server = server.tls_config(ServerTlsConfig::new().identity(identity))?;
+        let client_ca = options.client_ca;
+        let tls = tokio::task::spawn_blocking(move || -> Result<_> {
+            let identity = Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
+            let mut tls = ServerTlsConfig::new().identity(identity);
+            if let Some(path) = client_ca {
+                tls = tls.client_ca_root(Certificate::from_pem(std::fs::read(path)?));
+            }
+            Ok(tls)
+        })
+        .await??;
+        server = server.tls_config(tls)?;
         "https"
     } else {
         anyhow::ensure!(
@@ -140,20 +191,42 @@ pub async fn start(options: Options) -> Result<()> {
         }
     });
 
+    let admission = move |request| {
+        security.admit()?;
+        security.authenticate(&request, Permission::Connect)?;
+        Ok(request)
+    };
+    let connections = Arc::new(Semaphore::new(128));
+    let incoming = TcpListenerStream::new(listener).filter_map(move |socket| match socket {
+        Ok(socket) => connections.clone().try_acquire_owned().ok().map(|permit| {
+            Ok::<_, std::io::Error>(crate::admission::Connection {
+                socket,
+                _permit: permit,
+            })
+        }),
+        Err(error) => Some(Err(error)),
+    });
     let (stopping, incoming_stop) = tokio::sync::oneshot::channel();
     let server = server
-        .add_service(
-            WorkerServiceServer::new(service.clone()).max_decoding_message_size(256 * 1024),
-        )
-        .add_service(
-            OperatorServiceServer::new(service.clone()).max_decoding_message_size(64 * 1024),
-        )
-        .add_service(
+        .add_service(tonic::service::interceptor::InterceptedService::new(
+            WorkerServiceServer::new(service.clone())
+                .max_decoding_message_size(256 * 1024)
+                .max_encoding_message_size(16 * 1024 * 1024),
+            admission.clone(),
+        ))
+        .add_service(tonic::service::interceptor::InterceptedService::new(
+            OperatorServiceServer::new(service.clone())
+                .max_decoding_message_size(64 * 1024)
+                .max_encoding_message_size(4 * 1024 * 1024),
+            admission.clone(),
+        ))
+        .add_service(tonic::service::interceptor::InterceptedService::new(
             ArtifactServiceServer::new(service)
                 .max_decoding_message_size(1024 * 1024)
                 .max_encoding_message_size(1024 * 1024),
-        )
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+            admission,
+        ))
+        .serve_with_incoming_shutdown(incoming, async {
             let _ = incoming_stop.await;
         });
     tokio::pin!(server);
@@ -168,6 +241,9 @@ pub async fn start(options: Options) -> Result<()> {
         }
     };
     caretaker.abort();
+    if let Some(reloader) = reloader {
+        reloader.abort();
+    }
     result?;
     Ok(())
 }
@@ -217,7 +293,7 @@ impl Controller {
 #[tonic::async_trait]
 impl WorkerService for Controller {
     async fn publish_logs(&self, request: Request<LiveLogUpdate>) -> Reply<Ack> {
-        let mut update = authorize(request, &self.worker_token)?;
+        let mut update = self.security.authorize_worker(request)?;
         let (id, session) = credentials(update.credentials.take())?;
         let logs = update
             .logs
@@ -238,7 +314,12 @@ impl WorkerService for Controller {
     }
 
     async fn register(&self, request: Request<RegisterRequest>) -> Reply<Lease> {
-        let request = authorize(request, &self.worker_token)?;
+        let request = self.security.authorize_worker(request)?;
+        if request.recovery_protocol > 1
+            || (self.security.is_managed() && request.recovery_protocol != 1)
+        {
+            return Err(invalid("unsupported recovery protocol"));
+        }
         let (id, session) = credentials(request.credentials)?;
         let caps = request
             .capabilities
@@ -276,7 +357,7 @@ impl WorkerService for Controller {
     }
 
     async fn heartbeat(&self, request: Request<HeartbeatRequest>) -> Reply<Lease> {
-        let request = authorize(request, &self.worker_token)?;
+        let request = self.security.authorize_worker(request)?;
         validate_cache_inventory(request.cache.as_ref())?;
         validate_telemetry(&request.telemetry_json)?;
         if request.known.len() > 2 * resources::MAX_SLOTS as usize
@@ -307,8 +388,12 @@ impl WorkerService for Controller {
     }
 
     async fn acquire(&self, request: Request<AcquireRequest>) -> Reply<Assignment> {
-        let request = authorize(request, &self.worker_token)?;
-        if request.known.len() > 2 * resources::MAX_SLOTS as usize {
+        let request = self.security.authorize_worker(request)?;
+        if request.known.len() > 2 * resources::MAX_SLOTS as usize
+            || request.known.iter().any(|a| {
+                a.job_id == 0 || a.job_id > i64::MAX as u64 || !(1..=5).contains(&a.attempt)
+            })
+        {
             return Err(invalid("too many acknowledged assignments"));
         }
         let (id, session) = credentials(request.credentials)?;
@@ -326,7 +411,7 @@ impl WorkerService for Controller {
     }
 
     async fn probe(&self, request: Request<ProbeRequest>) -> Reply<ProbeResponse> {
-        let request = authorize(request, &self.worker_token)?;
+        let request = self.security.authorize(request, Permission::Worker)?;
         if request.data.len() > 128 * 1024 {
             return Err(invalid("calibration payload exceeds 128 KiB"));
         }
@@ -334,7 +419,7 @@ impl WorkerService for Controller {
     }
 
     async fn report(&self, request: Request<ReportRequest>) -> Reply<Ack> {
-        let mut request = authorize(request, &self.worker_token)?;
+        let mut request = self.security.authorize_worker(request)?;
         let (id, session) = credentials(request.credentials.take())?;
         checked_id(request.job_id)?;
         let result = request
@@ -350,6 +435,7 @@ impl WorkerService for Controller {
             || !matches!(request.execution_id.len(), 0 | 16)
             || FailureClass::try_from(result.failure).is_err()
             || result.error.len() > 2048
+            || result.duration_ms > i64::MAX as u64
             || (result.exit_code.is_some() && result.signal.is_some())
             || (result.exit_code.is_none() && result.signal.is_none() && result.error.is_empty())
             || logs.stdout.len() > MAX_LOG_BYTES
@@ -427,7 +513,7 @@ impl WorkerService for Controller {
     }
 
     async fn publish_checkpoint(&self, request: Request<PublishCheckpointRequest>) -> Reply<Ack> {
-        let mut request = authorize(request, &self.worker_token)?;
+        let mut request = self.security.authorize_worker(request)?;
         let (id, session) = credentials(request.credentials.take())?;
         checked_id(request.job_id)?;
         if !(1..=5).contains(&request.attempt)
@@ -459,7 +545,7 @@ impl WorkerService for Controller {
     }
 
     async fn disconnect(&self, request: Request<DisconnectRequest>) -> Reply<Ack> {
-        let (id, session) = credentials(authorize(request, &self.worker_token)?.credentials)?;
+        let (id, session) = credentials(self.security.authorize_worker(request)?.credentials)?;
         self.db(move |store, now| store.disconnect(now, &id, &session))
             .await?;
         Ok(Response::new(Ack {}))
@@ -469,7 +555,7 @@ impl WorkerService for Controller {
 #[tonic::async_trait]
 impl OperatorService for Controller {
     async fn monitor(&self, request: Request<MonitorRequest>) -> Reply<MonitorResponse> {
-        let mut query = authorize(request, &self.operator_token)?;
+        let mut query = self.security.authorize(request, Permission::Read)?;
         if query.limit == 0 {
             query.limit = 100;
         }
@@ -497,7 +583,7 @@ impl OperatorService for Controller {
         &self,
         request: Request<MonitorConfiguration>,
     ) -> Reply<MonitorResponse> {
-        let request = authorize(request, &self.operator_token)?;
+        let request = self.security.authorize(request, Permission::Admin)?;
         if request.json.len() > 4096 {
             return Err(invalid("monitoring config exceeds 4 KiB"));
         }
@@ -516,7 +602,7 @@ impl OperatorService for Controller {
     }
 
     async fn features(&self, request: Request<Ack>) -> Reply<ControllerFeatures> {
-        authorize(request, &self.operator_token)?;
+        self.security.authorize(request, Permission::Read)?;
         Ok(Response::new(ControllerFeatures {
             monitoring_protocol: 1,
             resource_protocol: 1,
@@ -526,12 +612,17 @@ impl OperatorService for Controller {
     }
 
     async fn submit(&self, request: Request<SubmitRequest>) -> Reply<Job> {
-        let request = authorize(request, &self.operator_token)?;
+        let principal = self.security.authenticate(&request, Permission::Submit)?;
+        let request = request.into_inner();
+        if self.security.is_managed() && request.request_id.len() != 16 {
+            return Err(invalid("managed submissions require a 16-byte request ID"));
+        }
         let mut task = request.task.ok_or_else(|| invalid("task is required"))?;
         if let Some(platform) = &mut task.platform {
             platform.arch = resources::canonical_arch(&platform.arch).to_string();
         }
         validate_task(&task)?;
+        principal.execution(&task)?;
         task.staging_objects.clear();
         if !task.inputs.is_empty() {
             let store = self.artifacts.clone();
@@ -588,7 +679,7 @@ impl OperatorService for Controller {
     }
 
     async fn list_jobs(&self, request: Request<ListJobsRequest>) -> Reply<JobList> {
-        let request = authorize(request, &self.operator_token)?;
+        let request = self.security.authorize(request, Permission::Read)?;
         let before = if request.before_id == 0 {
             0
         } else {
@@ -602,14 +693,14 @@ impl OperatorService for Controller {
     }
 
     async fn get_job(&self, request: Request<JobRequest>) -> Reply<Job> {
-        let id = checked_id(authorize(request, &self.operator_token)?.job_id)?;
+        let id = checked_id(self.security.authorize(request, Permission::Read)?.job_id)?;
         Ok(Response::new(
             self.db(move |store, now| store.get(now, id)).await?,
         ))
     }
 
     async fn logs(&self, request: Request<JobRequest>) -> Reply<JobLogs> {
-        let id = checked_id(authorize(request, &self.operator_token)?.job_id)?;
+        let id = checked_id(self.security.authorize(request, Permission::Read)?.job_id)?;
         Ok(Response::new(
             self.db(move |store, now| store.monitored_logs(now, id))
                 .await?,
@@ -617,14 +708,14 @@ impl OperatorService for Controller {
     }
 
     async fn cancel(&self, request: Request<JobRequest>) -> Reply<Job> {
-        let id = checked_id(authorize(request, &self.operator_token)?.job_id)?;
+        let id = checked_id(self.security.authorize(request, Permission::Admin)?.job_id)?;
         Ok(Response::new(
             self.db(move |store, now| store.cancel(now, id)).await?,
         ))
     }
 
     async fn set_worker_mode(&self, request: Request<SetWorkerModeRequest>) -> Reply<Worker> {
-        let request = authorize(request, &self.operator_token)?;
+        let request = self.security.authorize(request, Permission::Admin)?;
         let mode =
             WorkerMode::try_from(request.mode).map_err(|_| invalid("invalid worker mode"))?;
         if mode == WorkerMode::Unspecified
@@ -644,7 +735,7 @@ impl OperatorService for Controller {
     }
 
     async fn list_workers(&self, request: Request<ListWorkersRequest>) -> Reply<WorkerList> {
-        let request = authorize(request, &self.operator_token)?;
+        let request = self.security.authorize(request, Permission::Read)?;
         let limit = page_limit(request.limit)?;
         if !request.after_id.is_empty() && !identifier(&request.after_id) {
             return Err(invalid("invalid worker cursor"));
@@ -665,7 +756,8 @@ impl ArtifactService for Controller {
         Pin<Box<dyn Stream<Item = std::result::Result<ArtifactChunk, Status>> + Send>>;
 
     async fn status(&self, request: Request<ArtifactRequest>) -> Reply<ArtifactStatus> {
-        authorize_artifact(&request, &self.worker_token, &self.operator_token)?;
+        self.security
+            .authenticate(&request, Permission::ArtifactRead)?;
         let digest = parse_digest(&request.get_ref().digest)?;
         let store = self.artifacts.clone();
         let status = tokio::task::spawn_blocking(move || -> Checked<ArtifactStatus> {
@@ -692,7 +784,14 @@ impl ArtifactService for Controller {
         &self,
         request: Request<tonic::Streaming<ArtifactChunk>>,
     ) -> Reply<ArtifactDescriptor> {
-        authorize_artifact(&request, &self.worker_token, &self.operator_token)?;
+        self.security
+            .authenticate(&request, Permission::ArtifactWrite)?;
+        let permit = self
+            .transfers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("artifact transfer capacity reached"))?;
+        let maximum = self.max_artifact_bytes;
         let mut stream = request.into_inner();
         let first = artifact_message(&mut stream)
             .await?
@@ -703,6 +802,11 @@ impl ArtifactService for Controller {
                 .as_ref()
                 .ok_or_else(|| invalid("first artifact chunk requires a descriptor"))?,
         )?;
+        if expected.size > maximum {
+            return Err(Status::resource_exhausted(
+                "artifact exceeds per-object quota",
+            ));
+        }
         let expected_descriptor = expected.clone();
         let bytes_received = self.artifact_bytes_received.clone();
         bytes_received.fetch_add(first.data.len() as u64, Ordering::Relaxed);
@@ -713,6 +817,7 @@ impl ArtifactService for Controller {
             .map_err(|_| internal("artifact writer stopped"))?;
         let store = self.artifacts.clone();
         let writer = tokio::task::spawn_blocking(move || -> Checked<StoredDescriptor> {
+            let _permit = permit;
             let mut writer = store.begin(expected).map_err(artifact_error)?;
             if writer.is_complete() {
                 return Ok(expected_descriptor);
@@ -756,7 +861,13 @@ impl ArtifactService for Controller {
     }
 
     async fn download(&self, request: Request<ArtifactReadRequest>) -> Reply<Self::DownloadStream> {
-        authorize_artifact(&request, &self.worker_token, &self.operator_token)?;
+        self.security
+            .authenticate(&request, Permission::ArtifactRead)?;
+        let permit = self
+            .transfers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("artifact transfer capacity reached"))?;
         let request = request.into_inner();
         let digest = parse_digest(&request.digest)?;
         let chunk_size = match request.chunk_size {
@@ -770,6 +881,7 @@ impl ArtifactService for Controller {
         let bytes_sent = self.artifact_bytes_sent.clone();
         let (sender, receiver) = mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let chunks = store.read_chunks(digest, request.offset, chunk_size, compression);
             let result = match chunks {
                 Ok(mut chunks) => {
@@ -787,7 +899,7 @@ impl ArtifactService for Controller {
                                     compression: compression_wire,
                                 };
                                 first = false;
-                                if sender.blocking_send(Ok(message)).is_err() {
+                                if send_artifact_chunk(&sender, Ok(message)).is_err() {
                                     return;
                                 }
                             }
@@ -802,19 +914,20 @@ impl ArtifactService for Controller {
                 Err(error) => Some(artifact_error(error)),
             };
             if let Some(error) = result {
-                let _ = sender.blocking_send(Err(error));
+                let _ = send_artifact_chunk(&sender, Err(error));
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
 
     async fn inventory(&self, request: Request<Ack>) -> Reply<ArtifactCacheInventory> {
-        authorize_artifact(&request, &self.worker_token, &self.operator_token)?;
+        self.security
+            .authenticate(&request, Permission::ArtifactRead)?;
         let store = self.artifacts.clone();
         let sent = self.artifact_bytes_sent.load(Ordering::Relaxed);
         let received = self.artifact_bytes_received.load(Ordering::Relaxed);
         let mut inventory =
-            tokio::task::spawn_blocking(move || to_wire_inventory(store.inventory()))
+            tokio::task::spawn_blocking(move || to_wire_inventory(store.inventory_limit(1024)))
                 .await
                 .map_err(internal)?;
         inventory.network_bytes_sent = sent;
@@ -823,19 +936,26 @@ impl ArtifactService for Controller {
     }
 }
 
-fn authorize_artifact<T>(request: &Request<T>, worker: &Token, operator: &Token) -> Checked<()> {
-    let provided = request
-        .metadata()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let valid = provided.is_some_and(|value| {
-        bool::from(value.as_bytes().ct_eq(worker.encoded().as_bytes()))
-            || bool::from(value.as_bytes().ct_eq(operator.encoded().as_bytes()))
-    });
-    valid
-        .then_some(())
-        .ok_or_else(|| status(Code::Unauthenticated, "invalid role token"))
+fn send_artifact_chunk(
+    sender: &mpsc::Sender<std::result::Result<ArtifactChunk, Status>>,
+    mut value: std::result::Result<ArtifactChunk, Status>,
+) -> Checked<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match sender.try_send(value) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(Status::cancelled("download closed"));
+            }
+            Err(mpsc::error::TrySendError::Full(chunk)) => value = chunk,
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Status::deadline_exceeded(
+                "download consumer stopped making progress",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 async fn artifact_message(
@@ -926,23 +1046,11 @@ fn artifact_error(error: std::io::Error) -> Status {
         }
         std::io::ErrorKind::InvalidData => Code::DataLoss,
         std::io::ErrorKind::PermissionDenied => Code::PermissionDenied,
+        std::io::ErrorKind::StorageFull => Code::ResourceExhausted,
         _ => Code::Internal,
     };
     tracing::warn!("mesh controller: artifact store: {error}");
-    Status::new(code, error.to_string())
-}
-
-fn authorize<T>(request: Request<T>, token: &Token) -> Checked<T> {
-    let valid = request
-        .metadata()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|value| value.as_bytes().ct_eq(token.encoded().as_bytes()).into());
-    if !valid {
-        return Err(status(Code::Unauthenticated, "invalid role token"));
-    }
-    Ok(request.into_inner())
+    Status::new(code, "artifact store operation failed; see controller logs")
 }
 
 fn credentials(credentials: Option<WorkerCredentials>) -> Checked<(String, Vec<u8>)> {
@@ -1002,20 +1110,19 @@ fn validate_task(task: &Task) -> Checked<()> {
     {
         return Err(invalid("invalid artifact input or output specification"));
     }
-    if let Some(retry) = &task.retry {
-        if !(100..=300_000).contains(&retry.initial_backoff_ms)
+    if let Some(retry) = &task.retry
+        && (!(100..=300_000).contains(&retry.initial_backoff_ms)
             || !(retry.initial_backoff_ms..=300_000).contains(&retry.max_backoff_ms)
             || retry.retry_exit_codes.len() > 32
             || retry
                 .retry_exit_codes
                 .iter()
-                .any(|code| !(1..=255).contains(code))
-        {
-            return Err(invalid("invalid retry policy"));
-        }
+                .any(|code| !(1..=255).contains(code)))
+    {
+        return Err(invalid("invalid retry policy"));
     }
-    if let Some(checkpoint) = &task.checkpoint {
-        if !safe_relative(&checkpoint.path)
+    if let Some(checkpoint) = &task.checkpoint
+        && (!safe_relative(&checkpoint.path)
             || checkpoint.path.len() > 1024
             || !(100..=3_600_000).contains(&checkpoint.interval_ms)
             || !identifier(&checkpoint.format)
@@ -1032,12 +1139,11 @@ fn validate_task(task: &Task) -> Checked<()> {
             || !checkpoint
                 .resume_argv
                 .iter()
-                .any(|arg| arg.contains("{checkpoint}"))
-        {
-            return Err(invalid(
-                "invalid checkpoint path, format, interval, or resume command",
-            ));
-        }
+                .any(|arg| arg.contains("{checkpoint}")))
+    {
+        return Err(invalid(
+            "invalid checkpoint path, format, interval, or resume command",
+        ));
     }
     let mut paths = BTreeSet::new();
     if !task
@@ -1180,6 +1286,12 @@ mod tests {
             worker_token: Token::parse(&"ab".repeat(32)).unwrap(),
             operator_token: Token::parse(&"cd".repeat(32)).unwrap(),
             ttl_ms: 60_000,
+            security: Security::legacy(
+                &Token::parse(&"ab".repeat(32)).unwrap(),
+                &Token::parse(&"cd".repeat(32)).unwrap(),
+            ),
+            transfers: Arc::new(Semaphore::new(8)),
+            max_artifact_bytes: 1024 * 1024,
         }
     }
 

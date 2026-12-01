@@ -327,6 +327,17 @@ impl Store {
                     return read_job(tx, id);
                 }
             }
+            let outstanding: u64 = tx.query_row(
+                "SELECT count(*) FROM jobs WHERE state IN (1,2,3)",
+                [],
+                |r| r.get(0),
+            )?;
+            if outstanding >= 10_000 {
+                return Err(Error::Rpc(
+                    Code::ResourceExhausted,
+                    "outstanding job quota exhausted",
+                ));
+            }
             tx.execute(
                 "INSERT INTO jobs(request_id, task, os, arch, max_attempts, state, submitted_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1187,6 +1198,27 @@ fn energy_task_class(task: &Task) -> String {
 mod tests {
     use super::*;
     use mesh_protocol::v1::{Platform, ResultSummary};
+
+    #[test]
+    fn queue_quota_is_transactional_and_does_not_break_idempotent_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("queue.db")).unwrap();
+        let task = Task {
+            argv: vec!["/bin/true".into()],
+            max_attempts: 1,
+            ..Default::default()
+        };
+        let first = store.submit(1, task.clone(), Some(vec![1; 16])).unwrap();
+        store.conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<9999) INSERT INTO jobs(task,max_attempts,state,submitted_at) SELECT ?1,1,1,1 FROM n", [task.encode_to_vec()]).unwrap();
+        assert!(matches!(
+            store.submit(2, task.clone(), Some(vec![2; 16])),
+            Err(Error::Rpc(Code::ResourceExhausted, _))
+        ));
+        assert_eq!(
+            store.submit(2, task, Some(vec![1; 16])).unwrap().id,
+            first.id
+        );
+    }
 
     #[test]
     fn lease_expiry_and_session_changes_fence_stale_reports() {

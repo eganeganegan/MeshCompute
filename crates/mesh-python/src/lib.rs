@@ -28,7 +28,7 @@ mod python {
         // Copy contiguous bytes once rather than extracting a Python sequence element by element.
         let metadata = metadata.to_vec();
         let data = data.to_vec();
-        py.allow_threads(move || engine::start(owner, &metadata, data))
+        py.detach(move || engine::start(owner, &metadata, data))
             .map_err(exception)
     }
     #[pyfunction]
@@ -38,7 +38,7 @@ mod python {
         wait_ms: u32,
     ) -> PyResult<Option<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)>> {
         let result = py
-            .allow_threads(move || engine::poll(request, wait_ms))
+            .detach(move || engine::poll(request, wait_ms))
             .map_err(exception)?;
         result
             .map(|r| {
@@ -50,12 +50,12 @@ mod python {
     }
     #[pyfunction]
     fn cancel(py: Python<'_>, request: u64) -> PyResult<()> {
-        py.allow_threads(move || engine::cancel(request))
+        py.detach(move || engine::cancel(request))
             .map_err(exception)
     }
     #[pyfunction]
     fn release(py: Python<'_>, handle: u64) -> PyResult<()> {
-        py.allow_threads(move || engine::release(handle))
+        py.detach(move || engine::release(handle))
             .map_err(exception)
     }
     #[pymodule]

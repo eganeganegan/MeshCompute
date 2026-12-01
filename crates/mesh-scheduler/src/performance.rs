@@ -848,7 +848,9 @@ impl OnlineSelector {
         let (_, best_prediction) = ranked.first()?;
         self.decisions = self.decisions.saturating_add(1);
         let explore = self.exploration.every_n_decisions > 0
-            && self.decisions % self.exploration.every_n_decisions == 0;
+            && self
+                .decisions
+                .is_multiple_of(self.exploration.every_n_decisions);
         let selected = if explore {
             let limit = best_prediction
                 .expected_completion_ms

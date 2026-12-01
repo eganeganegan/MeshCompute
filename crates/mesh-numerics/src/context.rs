@@ -550,8 +550,10 @@ impl Op<'_> {
             out.extend(
                 result[0]
                     .bytes()
-                    .chunks_exact(8)
-                    .map(|v| u64::from_le_bytes(v.try_into().unwrap())),
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|v| u64::from_le_bytes(*v)),
             );
         }
         Ok(out)

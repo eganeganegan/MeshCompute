@@ -80,11 +80,11 @@ unsafe fn call(error: *mut MeshBuffer, f: impl FnOnce() -> Result<()>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
-            if !error.is_null() {
-                if let Ok(b) = allocate(serde_json::to_vec(&e).unwrap_or_default()) {
-                    // SAFETY: same caller-owned output slot.
-                    unsafe { error.write(b) };
-                }
+            if !error.is_null()
+                && let Ok(b) = allocate(serde_json::to_vec(&e).unwrap_or_default())
+            {
+                // SAFETY: same caller-owned output slot.
+                unsafe { error.write(b) };
             }
             e.code
         }

@@ -153,7 +153,7 @@ impl NumericalContext {
         let p = a.precision;
         let (m, k, n) = (a.plan.shape[0], a.plan.shape[1], b.plan.shape[1]);
         let mut rows = (self.size() as f64).sqrt() as usize;
-        while self.size() % rows != 0 {
+        while !self.size().is_multiple_of(rows) {
             rows -= 1;
         }
         if self.capacities.iter().any(|c| c.weight == 0.0) {
@@ -742,10 +742,10 @@ impl NumericalContext {
         let mut moved = 0usize;
         for a in &array.plan.shards {
             for b in &proposed.shards {
-                if a.owner != b.owner {
-                    if let Some(overlap) = intersection(a, b) {
-                        moved += overlap.elements()?;
-                    }
+                if a.owner != b.owner
+                    && let Some(overlap) = intersection(a, b)
+                {
+                    moved += overlap.elements()?;
                 }
             }
         }

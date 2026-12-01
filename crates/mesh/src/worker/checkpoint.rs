@@ -174,7 +174,7 @@ mod tests {
             artifact: Some(artifact_transfer::to_wire_descriptor(&descriptor)),
             ..Default::default()
         });
-        let transport = crate::channel("http://127.0.0.1:1", None).unwrap();
+        let transport = crate::channel("http://127.0.0.1:1", None).await.unwrap();
         let staging = StagingArea::create(cache.clone(), "checkpoint-test").unwrap();
         let transfer = Transfer {
             cache,

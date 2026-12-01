@@ -191,16 +191,15 @@ fn executables(extra: &[String]) -> Vec<Executable> {
                 name: name.into(),
                 path: executable,
             });
-        } else if name == "gromacs" {
-            if let Some(executable) = ["gmx", "gmx_mpi"]
+        } else if name == "gromacs"
+            && let Some(executable) = ["gmx", "gmx_mpi"]
                 .iter()
                 .find_map(|name| find_executable(name, &path))
-            {
-                commands.push(Executable {
-                    name: name.into(),
-                    path: executable,
-                });
-            }
+        {
+            commands.push(Executable {
+                name: name.into(),
+                path: executable,
+            });
         }
     }
     commands

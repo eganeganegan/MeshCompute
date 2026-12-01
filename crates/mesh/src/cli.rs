@@ -24,9 +24,10 @@ const DEFAULT_CONTROLLER: &str = "http://127.0.0.1:50051";
 const HELP: &str = "Usage:
   mesh monitor --help  (runtime monitoring, JSON, administration, optional web/TUI)
   mesh controller start [--listen IP:PORT] [--db PATH] [--artifact-store PATH] [--lease-secs SECONDS]
-      [--tls-cert PEM --tls-key PEM] [--scheduling-config PATH]
+      [--tls-cert PEM --tls-key PEM --client-ca PEM --security-policy JSON]
+      [--artifact-quota SIZE --max-artifact-size SIZE] [--scheduling-config PATH]
   mesh worker start [--controller URL] [--ca PEM] [--name NAME] [--identity PATH]
-      [--cpu-slots N] [--memory-limit SIZE] [--max-concurrency N]
+      [--execution-policy JSON] [--cpu-slots N] [--memory-limit SIZE] [--max-concurrency N]
       [--gpu-devices LIST] [--gpu-memory-limit SIZE]
       [--labels LIST] [--exclusive LIST] [--probe-executables LIST]
       [--benchmark | --no-benchmark] [--cgroup-root PATH]
@@ -72,6 +73,7 @@ pub async fn run() -> Result<()> {
         .into_iter();
 
     match args.next().as_deref() {
+        Some("maintenance") => crate::maintenance::run(args.collect()).await,
         Some("controller") => {
             ensure!(
                 args.next().as_deref() == Some("start"),
@@ -110,16 +112,24 @@ pub async fn run() -> Result<()> {
                     Ok(config)
                 })
                 .transpose()?;
-            options.done()?;
-            controller::start(controller::Options {
+            let controller_options = controller::Options {
                 address,
                 database,
                 artifact_store,
                 tls,
+                client_ca: options.path("--client-ca"),
+                security_policy: options.path("--security-policy"),
+                artifact_quota: options
+                    .bytes("--artifact-quota")?
+                    .unwrap_or(64 * 1024 * 1024 * 1024),
+                max_artifact_bytes: options
+                    .bytes("--max-artifact-size")?
+                    .unwrap_or(16 * 1024 * 1024 * 1024),
                 lease_secs,
                 scheduling,
-            })
-            .await
+            };
+            options.done()?;
+            controller::start(controller_options).await
         }
         Some("worker") => {
             match args.next().as_deref() {
@@ -168,6 +178,7 @@ pub async fn run() -> Result<()> {
                 ca,
                 name,
                 identity,
+                execution_policy: options.path("--execution-policy"),
                 benchmark,
                 drain_grace: Duration::from_secs(drain_grace),
                 drain_battery_percent,
@@ -239,7 +250,7 @@ async fn artifact_command(mut args: std::vec::IntoIter<String>) -> Result<()> {
     let compression =
         parse_compression(options.take("--compression").as_deref().unwrap_or("none"))?;
     let token = Token::from_env("MESH_OPERATOR_TOKEN")?;
-    let mut client = ArtifactServiceClient::new(channel(&address, ca.as_deref())?)
+    let mut client = ArtifactServiceClient::new(channel(&address, ca.as_deref()).await?)
         .max_decoding_message_size(1024 * 1024)
         .max_encoding_message_size(1024 * 1024);
     let value = match command.as_str() {
@@ -431,7 +442,7 @@ async fn worker_mode(mode: WorkerMode, mut args: std::vec::IntoIter<String>) -> 
     let (address, ca) = connection(&mut options);
     options.done()?;
     let token = Token::from_env("MESH_OPERATOR_TOKEN")?;
-    let mut client = OperatorServiceClient::new(channel(&address, ca.as_deref())?);
+    let mut client = OperatorServiceClient::new(channel(&address, ca.as_deref()).await?);
     let request = SetWorkerModeRequest {
         worker_id,
         mode: mode as i32,
@@ -454,7 +465,7 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
     let mut options = Options::parse(args, command == "submit")?;
     let (address, ca) = connection(&mut options);
     let token = Token::from_env("MESH_OPERATOR_TOKEN")?;
-    let mut client = OperatorServiceClient::new(channel(&address, ca.as_deref())?)
+    let mut client = OperatorServiceClient::new(channel(&address, ca.as_deref()).await?)
         .max_decoding_message_size(16 * 1024 * 1024);
     let value = match command {
         "nodes" => {
@@ -535,8 +546,9 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
             let mut inputs = Vec::new();
             if let Some(specifications) = input_specs {
                 use mesh_protocol::v1::artifact_service_client::ArtifactServiceClient;
-                let mut artifacts = ArtifactServiceClient::new(channel(&address, ca.as_deref())?)
-                    .max_decoding_message_size(1024 * 1024);
+                let mut artifacts =
+                    ArtifactServiceClient::new(channel(&address, ca.as_deref()).await?)
+                        .max_decoding_message_size(1024 * 1024);
                 for specification in specifications.split(',') {
                     let (digest, path) = specification
                         .split_once('=')

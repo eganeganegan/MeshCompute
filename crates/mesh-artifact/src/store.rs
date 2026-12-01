@@ -149,14 +149,14 @@ impl Compression {
                 Ok(bytes.to_vec())
             }
             Self::Rle => {
-                if bytes.len() % 3 != 0 {
+                if !bytes.len().is_multiple_of(3) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid RLE chunk length",
                     ));
                 }
                 let mut decoded = Vec::new();
-                for run in bytes.chunks_exact(3) {
+                for run in bytes.as_chunks::<3>().0 {
                     let count = u16::from_be_bytes([run[0], run[1]]) as usize;
                     if count == 0 || decoded.len().saturating_add(count) > maximum {
                         return Err(io::Error::new(
@@ -206,6 +206,7 @@ pub struct Store {
 struct Inner {
     root: PathBuf,
     capacity: Option<u64>,
+    durable: bool,
     state: Mutex<State>,
     _ownership: FileLock,
 }
@@ -227,7 +228,21 @@ struct Entry {
 
 impl Store {
     pub fn open(root: impl Into<PathBuf>, capacity: Option<u64>) -> io::Result<Self> {
-        let root = root.into();
+        Self::open_inner(root.into(), capacity, false)
+    }
+
+    /// A bounded authoritative store never evicts published artifacts.
+    pub fn open_durable(root: impl Into<PathBuf>, quota: u64) -> io::Result<Self> {
+        if quota == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "artifact quota must be positive",
+            ));
+        }
+        Self::open_inner(root.into(), Some(quota), true)
+    }
+
+    fn open_inner(root: PathBuf, capacity: Option<u64>, durable: bool) -> io::Result<Self> {
         fs::create_dir_all(root.join("objects"))?;
         fs::create_dir_all(root.join("partial"))?;
         fs::create_dir_all(root.join("work"))?;
@@ -241,6 +256,7 @@ impl Store {
             inner: Arc::new(Inner {
                 root,
                 capacity,
+                durable,
                 state: Mutex::new(State::default()),
                 _ownership: ownership,
             }),
@@ -386,6 +402,23 @@ impl Store {
                 lock: None,
             });
         }
+        if self.inner.durable {
+            let mut state = self.state();
+            if !state.partial_sizes.contains_key(&expected.digest)
+                && (state
+                    .entries
+                    .len()
+                    .saturating_add(state.partial_sizes.len())
+                    >= 100_000
+                    || state.partial_sizes.len() >= 1024)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "artifact object or partial count quota exhausted",
+                ));
+            }
+            state.partial_sizes.entry(expected.digest).or_insert(0);
+        }
         let lock = FileLock::exclusive(&self.lock_path(expected.digest))?;
         if let Some(existing) = self.descriptor(expected.digest) {
             if existing.size != expected.size {
@@ -421,6 +454,9 @@ impl Store {
             offset = 0;
         }
         file.seek(SeekFrom::Start(offset))?;
+        if self.inner.durable {
+            self.state().partial_sizes.insert(expected.digest, offset);
+        }
         Ok(ResumableWriter {
             store: self.clone(),
             expected,
@@ -583,6 +619,15 @@ impl Store {
             .values()
             .map(|entry| entry.descriptor.size)
             .sum::<u64>();
+        if self.inner.durable {
+            if used.saturating_add(incoming) > capacity {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "durable artifact quota exhausted; published objects are never evicted",
+                ));
+            }
+            return Ok(());
+        }
         let pinned = state
             .entries
             .values()
@@ -800,8 +845,23 @@ impl ResumableWriter {
                 .get(&self.expected.digest)
                 .copied()
                 .unwrap_or(0);
-            if used.saturating_sub(current).saturating_add(next) > capacity {
-                return Err(io::Error::other(
+            let committed = if self.store.inner.durable {
+                state
+                    .entries
+                    .values()
+                    .map(|e| e.descriptor.size)
+                    .fold(0u64, u64::saturating_add)
+            } else {
+                0
+            };
+            if used
+                .saturating_sub(current)
+                .saturating_add(next)
+                .saturating_add(committed)
+                > capacity
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
                     "cache partial transfer budget is exhausted",
                 ));
             }
@@ -1020,6 +1080,42 @@ fn unix_time_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn authoritative_quota_counts_partials_and_never_evicts_published_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open_durable(dir.path(), 8).unwrap();
+        let first = store
+            .ingest_bytes(b"1234", super::ArtifactKind::Input)
+            .unwrap();
+        let (digest, size) = super::Digest::hash_reader(&b"56789"[..]).unwrap();
+        let mut writer = store
+            .begin(super::Descriptor {
+                digest,
+                size,
+                kind: super::ArtifactKind::Input,
+            })
+            .unwrap();
+        writer
+            .write_chunk(0, b"5678", super::Compression::None)
+            .unwrap();
+        assert!(
+            writer
+                .write_chunk(4, b"9", super::Compression::None)
+                .is_err()
+        );
+        drop(writer);
+        drop(store);
+        let store = super::Store::open_durable(dir.path(), 8).unwrap();
+        assert!(store.contains(first.digest));
+        assert_eq!(store.partial_offset(digest).unwrap(), 4);
+        assert_eq!(store.inventory().metrics.evictions, 0);
+        assert!(
+            store
+                .ingest_bytes(b"abcde", super::ArtifactKind::Input)
+                .is_err()
+        );
+        assert!(store.contains(first.digest));
+    }
     use super::*;
 
     #[test]

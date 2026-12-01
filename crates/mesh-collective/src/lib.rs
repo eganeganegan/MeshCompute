@@ -179,7 +179,7 @@ impl WorkerGroup {
                         }
                         #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
                     };
-                    tokio::select! { result=reading=>if let Err(error)=result {if !closing.load(Ordering::SeqCst) {fail.abort(format!("rank {peer} data disconnect/protocol error: {error}"));}}, _=fail.failed()=>{} }
+                    tokio::select! { result=reading=>if let Err(error)=result && !closing.load(Ordering::SeqCst) {fail.abort(format!("rank {peer} data disconnect/protocol error: {error}"));}, _=fail.failed()=>{} }
                 });
             }
             let joined = Self(Arc::new(Inner{group,rank,peers,control,coordinator,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing,traffic}));

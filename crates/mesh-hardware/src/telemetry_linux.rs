@@ -133,15 +133,13 @@ pub(super) fn sample(root: &Path) -> (Telemetry, Option<(u64, u64)>) {
                 // Multiple batteries: use lowest reported charge, without assuming equal capacities.
                 if let Some(v) =
                     number(supply.join("capacity")).filter(|v| (0.0..=100.0).contains(v))
-                {
-                    if report
+                    && report
                         .battery_percent
                         .value
                         .is_none_or(|previous| v < previous)
-                    {
-                        report.battery_percent =
-                            Reading::measured(v, &supply.join("capacity").to_string_lossy());
-                    }
+                {
+                    report.battery_percent =
+                        Reading::measured(v, &supply.join("capacity").to_string_lossy());
                 }
                 if let Some(state) = text(supply.join("status")) {
                     discharging |= state == "Discharging";

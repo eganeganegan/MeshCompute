@@ -19,4 +19,6 @@
 
 | [0015. Shared client and language ABI](0015-shared-client-and-language-abi.md) | Accepted |
 
+| [0016. Managed remote admission and explicit trusted pools](0016-managed-security-and-trusted-pools.md) | Accepted |
+
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.

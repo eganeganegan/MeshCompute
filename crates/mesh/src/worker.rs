@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs::OpenOptions,
     future::Future,
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -43,6 +43,7 @@ pub struct Options {
     pub ca: Option<PathBuf>,
     pub name: String,
     pub identity: Option<PathBuf>,
+    pub execution_policy: Option<PathBuf>,
     pub cpu_slots: Option<u32>,
     pub memory_bytes: Option<u64>,
     pub max_concurrency: u32,
@@ -68,6 +69,7 @@ struct Worker {
     token: Token,
     registration: RegisterRequest,
     registered: bool,
+    execution_policy: crate::security::ExecutionPolicy,
     running: BTreeMap<(u64, u32), Running>,
     pending: BTreeMap<(u64, u32), ReportRequest>,
     reporting: Option<InFlightReport>,
@@ -94,14 +96,30 @@ struct Running {
     lease: watch::Sender<Option<Deadline>>,
     execution_id: Vec<u8>,
     process: JoinHandle<ReportRequest>,
+    max_until: Instant,
 }
 
 pub async fn start(options: Options) -> Result<()> {
     let token = Token::from_env("MESH_WORKER_TOKEN")?;
-    let key = match options.identity.as_deref() {
-        Some(path) => identity_key(path)?,
-        None => random()?,
-    };
+    anyhow::ensure!(
+        !options.address.starts_with("https://")
+            || (options.execution_policy.is_some() && options.identity.is_some()),
+        "HTTPS workers require --execution-policy and a persistent --identity"
+    );
+    let identity = options.identity.clone();
+    let policy = options.execution_policy.clone();
+    let (key, execution_policy) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let key = match identity {
+            Some(path) => identity_key(&path)?,
+            None => random()?,
+        };
+        let policy = match policy {
+            Some(path) => crate::security::ExecutionPolicy::read(&path)?,
+            None => crate::security::ExecutionPolicy::trusted_local(),
+        };
+        Ok((key, policy))
+    })
+    .await??;
     let directory = std::env::current_dir()?;
     let benchmark = options.benchmark;
     let cgroup = options.cgroup_root.clone();
@@ -123,12 +141,16 @@ pub async fn start(options: Options) -> Result<()> {
         tokio::task::spawn_blocking(move || ArtifactStore::open(cache_path, Some(cache_capacity)))
             .await??;
     let max_concurrency = options.max_concurrency as usize;
-    let transport = channel(&options.address, options.ca.as_deref())?;
+    let transport = channel(&options.address, options.ca.as_deref()).await?;
     let mut worker = Worker {
-        client: WorkerServiceClient::new(transport),
-        artifacts: ArtifactServiceClient::new(channel(&options.address, options.ca.as_deref())?)
-            .max_decoding_message_size(1024 * 1024)
-            .max_encoding_message_size(1024 * 1024),
+        client: WorkerServiceClient::new(transport)
+            .max_decoding_message_size(16 * 1024 * 1024)
+            .max_encoding_message_size(256 * 1024),
+        artifacts: ArtifactServiceClient::new(
+            channel(&options.address, options.ca.as_deref()).await?,
+        )
+        .max_decoding_message_size(1024 * 1024)
+        .max_encoding_message_size(1024 * 1024),
         cache,
         compression: options.artifact_compression,
         token,
@@ -142,6 +164,7 @@ pub async fn start(options: Options) -> Result<()> {
             recovery_protocol: 1,
         },
         registered: false,
+        execution_policy,
         running: BTreeMap::new(),
         pending: BTreeMap::new(),
         reporting: None,
@@ -335,13 +358,13 @@ impl Worker {
                 "invalid lease returned by controller",
             ));
         }
-        let deadline = Deadline::new(now, wall, ttl - LEASE_MARGIN);
 
         let mut finished = Vec::new();
         let legacy_cancellation =
             lease.cancellations.is_empty() && lease.cancel_requested && self.running.len() == 1;
         for (&key, running) in &self.running {
-            if running.lease.borrow().is_some_and(Deadline::expired)
+            if now >= running.max_until
+                || running.lease.borrow().is_some_and(Deadline::expired)
                 || (lease.recovery_protocol >= 1
                     && !lease.active.iter().any(|a| (a.job_id, a.attempt) == key))
                 || legacy_cancellation
@@ -352,7 +375,11 @@ impl Worker {
             {
                 running.lease.send_replace(None);
             } else if running.lease.borrow().is_some() {
-                running.lease.send_replace(Some(deadline));
+                running.lease.send_replace(Some(Deadline::new(
+                    now,
+                    wall,
+                    (ttl - LEASE_MARGIN).min(running.max_until.saturating_duration_since(now)),
+                )));
             }
             if running.process.is_finished() {
                 finished.push(key);
@@ -452,13 +479,31 @@ impl Worker {
                         "controller returned an invalid assignment",
                     ));
                 }
-                let deadline = if lease.recovery_protocol >= 1 {
-                    let ttl = Duration::from_millis(task.valid_for_ms.into());
-                    Deadline::new(acquire_now, acquire_wall, ttl.saturating_sub(LEASE_MARGIN))
-                } else {
-                    deadline
-                };
                 let key = (task.job_id, task.attempt);
+                if !self.execution_policy.permits(&task) {
+                    let mut report = failed_report(
+                        key,
+                        "worker execution policy denied the command or resume command",
+                        FailureClass::WorkerError,
+                    );
+                    report.execution_id = task.execution_id;
+                    report.credentials = credentials.clone();
+                    self.pending.insert(key, report);
+                    return Ok(INITIAL_DELAY.min(heartbeat));
+                }
+                let max_until =
+                    acquire_now + Duration::from_secs(self.execution_policy.max_task_seconds);
+                let deadline = Deadline::new(
+                    acquire_now,
+                    acquire_wall,
+                    Duration::from_millis(if lease.recovery_protocol >= 1 {
+                        task.valid_for_ms.into()
+                    } else {
+                        lease.valid_for_ms.into()
+                    })
+                    .saturating_sub(LEASE_MARGIN)
+                    .min(max_until.saturating_duration_since(acquire_now)),
+                );
                 if let std::collections::btree_map::Entry::Vacant(entry) = self.running.entry(key) {
                     let (lease, receiver) = watch::channel(Some(deadline));
                     let execution_id = task.execution_id.clone();
@@ -480,6 +525,7 @@ impl Worker {
                         lease,
                         process,
                         execution_id,
+                        max_until,
                     });
                     return Ok(INITIAL_DELAY.min(heartbeat));
                 }
@@ -497,14 +543,14 @@ impl Worker {
                 tokio::task::spawn_blocking(move || sampler.lock().ok().map(|mut s| s.sample()))
                     .await;
             if let Ok(Some(sample)) = sample {
-                if let Ok(bytes) = serde_json::to_vec(&sample) {
-                    if bytes.len() <= 64 * 1024 {
-                        self.registration
-                            .capabilities
-                            .as_mut()
-                            .expect("local capabilities")
-                            .telemetry_json = bytes;
-                    }
+                if let Ok(bytes) = serde_json::to_vec(&sample)
+                    && bytes.len() <= 64 * 1024
+                {
+                    self.registration
+                        .capabilities
+                        .as_mut()
+                        .expect("local capabilities")
+                        .telemetry_json = bytes;
                 }
                 let Some(threshold) = self.drain_battery_percent else {
                     return;
@@ -739,18 +785,6 @@ async fn execute_assignment(
     let key = (task.job_id, task.attempt);
     let inputs = task.inputs.clone();
     let outputs = task.outputs.clone();
-    if inputs.is_empty() && outputs.is_empty() && task.checkpoint.is_none() {
-        return execute_monitored(
-            task,
-            lease,
-            cgroup_root,
-            None,
-            control,
-            credentials,
-            transfer.token.clone(),
-        )
-        .await;
-    }
     if task.cancel_requested {
         return failed_report(
             key,
@@ -878,6 +912,23 @@ async fn execute_assignment(
             );
         }
     };
+    if inputs.is_empty() && outputs.is_empty() && task.checkpoint.is_none() {
+        let workdir = staging.path().to_path_buf();
+        let report = execute_monitored(
+            task,
+            lease,
+            cgroup_root,
+            Some(workdir),
+            control,
+            credentials,
+            transfer.token.clone(),
+        )
+        .await;
+        // Native tasks can leave large directory trees. Keep cleanup off the
+        // worker's single-thread async executor so heartbeats continue.
+        let _ = tokio::task::spawn_blocking(move || drop(staging)).await;
+        return report;
+    }
     let policy = task.checkpoint.take();
     let mut resumed = None;
     if let Some(policy) = &policy {
@@ -1261,7 +1312,11 @@ fn identity_key(path: &Path) -> Result<[u8; 32]> {
             Ok(key)
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let metadata = fs::metadata(path)?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            let metadata = file.metadata()?;
             anyhow::ensure!(
                 metadata.is_file()
                     && metadata.len() == 32
@@ -1269,9 +1324,10 @@ fn identity_key(path: &Path) -> Result<[u8; 32]> {
                 "{} must be a private 32-byte worker identity file",
                 path.display()
             );
-            fs::read(path)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("worker identity changed while reading"))
+            use std::io::Read;
+            let mut key = [0; 32];
+            file.read_exact(&mut key)?;
+            Ok(key)
         }
         Err(error) => {
             Err(error).with_context(|| format!("opening worker identity {}", path.display()))
