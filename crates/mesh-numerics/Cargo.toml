@@ -1,0 +1,26 @@
+[package]
+name = "mesh-numerics"
+description = "Explicitly partitioned, precision-aware distributed numerical computing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+metal = ["mesh-collective/metal"]
+
+[dependencies]
+anyhow = "1"
+mesh-collective = { path = "../mesh-collective", version = "0.1.0" }
+mesh-hardware.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

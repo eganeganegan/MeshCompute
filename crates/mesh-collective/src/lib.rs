@@ -33,6 +33,32 @@ const MAX_FRAME: usize = buffer::MAX_TENSOR_BYTES + 2048;
 const MAILBOX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PENDING: usize = 256;
 
+/// Bulk-plane framing counters, excluding TLS and dedicated control socket bytes.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Traffic {
+    pub sent_frame_bytes: u64,
+    pub received_frame_bytes: u64,
+    pub sent_frames: u64,
+    pub received_frames: u64,
+}
+#[derive(Default)]
+struct TrafficCounters {
+    sent_bytes: AtomicU64,
+    received_bytes: AtomicU64,
+    sent_frames: AtomicU64,
+    received_frames: AtomicU64,
+}
+impl TrafficCounters {
+    fn snapshot(&self) -> Traffic {
+        Traffic {
+            sent_frame_bytes: self.sent_bytes.load(Ordering::Relaxed),
+            received_frame_bytes: self.received_bytes.load(Ordering::Relaxed),
+            sent_frames: self.sent_frames.load(Ordering::Relaxed),
+            received_frames: self.received_frames.load(Ordering::Relaxed),
+        }
+    }
+}
+
 struct Message {
     source: usize,
     class: u8,
@@ -56,6 +82,7 @@ struct Inner {
     gate: Mutex<()>,
     sequence: AtomicU64,
     closing: Arc<AtomicBool>,
+    traffic: Arc<TrafficCounters>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -127,10 +154,11 @@ impl WorkerGroup {
             let inbox=Arc::new(Mailbox{pending:Mutex::new(VecDeque::new()),changed:Notify::new()});
             let budget=Arc::new(Semaphore::new(MAILBOX_BYTES));
             let closing=Arc::new(AtomicBool::new(false));
+            let traffic=Arc::new(TrafficCounters::default());
             let mut peers: Vec<Option<Mutex<Writer>>>=(0..group.members.len()).map(|_|None).collect();
             for (peer,stream) in incoming.into_iter().chain(outgoing) {
                 let (mut reader,writer)=tokio::io::split(stream); peers[peer]=Some(Mutex::new(writer));
-                let inbox=inbox.clone(); let budget=budget.clone(); let fail=failure.clone(); let closing=closing.clone();
+                let inbox=inbox.clone(); let budget=budget.clone(); let fail=failure.clone(); let closing=closing.clone(); let traffic=traffic.clone();
                 tokio::spawn(async move {
                     let reading=async {
                         loop {
@@ -138,6 +166,7 @@ impl WorkerGroup {
                             ensure!((25..=MAX_FRAME).contains(&n),"invalid data frame length");
                             let permit=budget.clone().acquire_many_owned(n as u32).await?;
                             let mut bytes=vec![0;n]; reader.read_exact(&mut bytes).await?;
+                            traffic.received_bytes.fetch_add((n+4) as u64,Ordering::Relaxed); traffic.received_frames.fetch_add(1,Ordering::Relaxed);
                             let class=bytes[0]; ensure!(class<=1,"invalid message class");
                             let context=u64::from_be_bytes(bytes[1..9].try_into()?);
                             let sequence=u64::from_be_bytes(bytes[9..17].try_into()?);
@@ -152,12 +181,15 @@ impl WorkerGroup {
                     tokio::select! { result=reading=>if let Err(error)=result {if !closing.load(Ordering::SeqCst) {fail.abort(format!("rank {peer} data disconnect/protocol error: {error}"));}}, _=fail.failed()=>{} }
                 });
             }
-            let joined = Self(Arc::new(Inner{group,rank,peers,control,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing}));
+            let joined = Self(Arc::new(Inner{group,rank,peers,control,inbox,failure:failure.clone(),gate:Mutex::new(()),sequence:AtomicU64::new(0),closing,traffic}));
             // Keep confirmation inside the same total admission deadline.
             joined.communicator(0).execute(Operation::Barrier, vec![], options).await?;
             Ok(joined)
         }).await?;
         Ok(joined)
+    }
+    pub fn traffic(&self) -> Traffic {
+        self.0.traffic.snapshot()
     }
     pub fn rank(&self) -> usize {
         self.0.rank
@@ -188,6 +220,10 @@ impl WorkerGroup {
             self.0.control.exchange(Request::Close { sequence }).await
         })
         .await
+    }
+    /// Observe a permanent group failure from higher-level distributed operations.
+    pub async fn aborted(&self) -> String {
+        self.0.failure.failed().await
     }
     pub fn abort(&self, reason: impl Into<String>) {
         self.0.failure.abort(reason);
@@ -250,6 +286,16 @@ impl Communicator {
         header[9..17].copy_from_slice(&sequence.to_be_bytes());
         header[17..25].copy_from_slice(&tag.to_be_bytes());
         transport::write_parts_frame(&mut *writer, &header, &encoded).await?;
+        self.group
+            .0
+            .traffic
+            .sent_bytes
+            .fetch_add((encoded.len() + 29) as u64, Ordering::Relaxed);
+        self.group
+            .0
+            .traffic
+            .sent_frames
+            .fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
     async fn accept(&self, source: usize, class: u8, sequence: u64, tag: u64) -> Result<Tensor> {

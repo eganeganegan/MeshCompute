@@ -976,6 +976,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-numerics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mesh-collective",
+ "mesh-hardware",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-protocol"
 version = "0.1.0"
 dependencies = [
