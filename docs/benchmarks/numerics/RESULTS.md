@@ -175,7 +175,7 @@ Weak efficiency is `T_serial(base)/T_distributed(P,scaled_size)`; values below o
 | 4 | f32 | 6.654 | False / 64 / 8192 | 18.382 | 0.586 | 1.765 | 14 / 8 |
 | 4 | mixed | 7.345 | False / 64 / 8192 | 22.925 | 0.651 | 1.596 | 14 / 8 |
 
-These configurations are an exploratory sample, not statistically established winners. Every option/precision case passed reference validation. Mixed precision trades f32 storage for f64 accumulation; no automatic precision selection is enabled. Adaptive cases perform real migration using declared synthetic throughput changes; predicted improvement is not a measured speedup. Local Jacobi sweeps reduce exchanges but change the convergence path. [All option timings and errors](results/2026-11-30/mac-options.md).
+These configurations are an exploratory sample, not statistically established winners. Every option/precision case passed reference validation. Solver fixtures request rtol=1e-9 for f64 and rtol=1e-5 for f32/mixed; cross-precision solver timings therefore use different stopping targets. Mixed precision trades f32 storage for f64 accumulation; no automatic precision selection is enabled. Adaptive cases perform real migration using declared synthetic throughput changes; predicted improvement is not a measured speedup. Local Jacobi sweeps reduce exchanges but change the convergence path. [All option timings and errors](results/2026-11-30/mac-options.md).
 
 | Workload | P | Host ms | Metal resident / CPU compute ms | Median max-rank staging ms |
 |---|---:|---:|---:|---:|

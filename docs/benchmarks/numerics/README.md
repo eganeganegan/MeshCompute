@@ -38,6 +38,10 @@ python3 docs/benchmarks/numerics/analyze.py /tmp/numerics-strong.json \
   --output /tmp/numerics-strong.md --json /tmp/numerics-summary.json
 ```
 
+Solver fixtures use explicit rtol=1e-9 for f64 and rtol=1e-5 for f32/mixed.
+Cross-precision solver timings compare different stopping targets; use the stored
+residuals and errors to assess the tradeoff.
+
 `--workloads` restricts operations. Size families are selectable through
 `--matrix-sizes`, `--solver-sizes`, `--vector-sizes`, `--sample-sizes` and
 `--particle-sizes`. `--iterations` is 1..20; it measures repeated operations after
