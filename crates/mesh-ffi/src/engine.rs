@@ -122,17 +122,23 @@ fn state() -> Result<&'static State> {
     }
     Ok(s)
 }
+/// Allocate without wrapping, using atomics available throughout our Rust MSRV range.
+pub(crate) fn next_counter(counter: &AtomicU64, limit: u64) -> Result<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current
+            .checked_add(1)
+            .filter(|next| *next <= limit)
+            .ok_or_else(|| Error::new(10, "resource IDs exhausted"))?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(current),
+            Err(actual) => current = actual,
+        }
+    }
+}
 pub(crate) fn insert(object: Object) -> Result<u64> {
     let s = state()?;
-    let id = s
-        .next
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            v.checked_add(1).filter(|n| *n <= u32::MAX as u64)
-        })
-        .map_err(|_| Error::new(10, "handle IDs exhausted"))?;
-    if id > u32::MAX as u64 {
-        return Err(Error::new(10, "handle IDs exhausted"));
-    }
+    let id = next_counter(&s.next, u32::MAX as u64)?;
     s.objects
         .lock()
         .map_err(|_| Error::new(10, "registry poisoned"))?
@@ -152,15 +158,7 @@ pub(crate) fn object(id: u64) -> Result<Arc<Object>> {
 pub fn retain(id: u64) -> Result<u64> {
     let value = object(id)?;
     let s = state()?;
-    let new_id = s
-        .next
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            v.checked_add(1).filter(|n| *n <= u32::MAX as u64)
-        })
-        .map_err(|_| Error::new(10, "handle IDs exhausted"))?;
-    if new_id > u32::MAX as u64 {
-        return Err(Error::new(10, "handle IDs exhausted"));
-    }
+    let new_id = next_counter(&s.next, u32::MAX as u64)?;
     s.objects
         .lock()
         .map_err(|_| Error::new(10, "registry poisoned"))?

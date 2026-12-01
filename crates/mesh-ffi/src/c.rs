@@ -3,10 +3,7 @@ use crate::engine::{self, Error, Result};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, OnceLock, atomic::AtomicU64},
 };
 #[repr(C)]
 pub struct MeshBuffer {
@@ -39,12 +36,7 @@ fn allocate(bytes: Vec<u8>) -> Result<MeshBuffer> {
         return Ok(MeshBuffer::default());
     }
     let bytes = bytes.into_boxed_slice();
-    let id = NEXT_BUFFER
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-        .map_err(|_| Error::new(10, "buffer IDs exhausted"))?;
-    if id == u64::MAX {
-        return Err(Error::new(10, "buffer IDs exhausted"));
-    }
+    let id = engine::next_counter(&NEXT_BUFFER, u64::MAX)?;
     let buffer = MeshBuffer {
         data: bytes.as_ptr(),
         len: bytes.len(),
