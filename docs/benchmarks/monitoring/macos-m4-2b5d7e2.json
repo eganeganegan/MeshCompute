@@ -1,0 +1,232 @@
+{
+  "schema_version": 1,
+  "source_revision": "2b5d7e2725b3d8a7dae06d4f3e60d2d065fa4f20",
+  "dirty_worktree": false,
+  "baseline_revision": "fd49bec",
+  "environment": {
+    "system": "Darwin",
+    "node": "Mac.lan",
+    "release": "27.0.0",
+    "version": "Darwin Kernel Version 27.0.0: Tue Aug 11 21:02:57 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T8132",
+    "machine": "arm64",
+    "processor": "arm"
+  },
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 22.1.8\n",
+  "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+  "python": "3.11.9 (main, Apr  8 2026, 00:58:32) [Clang 17.0.0 (clang-1700.3.19.1)]",
+  "conditions": {
+    "mesh": "target/release/mesh",
+    "baseline_mesh": "/tmp/mesh-monitoring-baseline-bin",
+    "baseline_revision": "fd49bec",
+    "tasks": 8,
+    "iterations": 5000000,
+    "samples": 3,
+    "preview": false
+  },
+  "trials": [
+    {
+      "elapsed_seconds": 6.586886458011577,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        169,
+        181,
+        170,
+        177,
+        178,
+        180,
+        188,
+        176
+      ],
+      "rss_kib_at_completion": [
+        13056,
+        16176
+      ],
+      "mode": "baseline",
+      "sample": 0
+    },
+    {
+      "elapsed_seconds": 6.577910666004755,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        185,
+        189,
+        187,
+        186,
+        182,
+        193,
+        181,
+        181
+      ],
+      "rss_kib_at_completion": [
+        14384,
+        17392
+      ],
+      "mode": "runtime",
+      "sample": 0
+    },
+    {
+      "elapsed_seconds": 6.563436750002438,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        191,
+        181,
+        181,
+        186,
+        183,
+        183,
+        178,
+        178
+      ],
+      "rss_kib_at_completion": [
+        14768,
+        17456,
+        11440
+      ],
+      "mode": "dashboard_stream",
+      "sample": 0
+    },
+    {
+      "elapsed_seconds": 6.5546774590038694,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        186,
+        179,
+        181,
+        177,
+        180,
+        178,
+        191,
+        178
+      ],
+      "rss_kib_at_completion": [
+        14752,
+        17408,
+        11424
+      ],
+      "mode": "dashboard_stream",
+      "sample": 1
+    },
+    {
+      "elapsed_seconds": 6.579886624997016,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        189,
+        179,
+        172,
+        180,
+        173,
+        177,
+        179,
+        181
+      ],
+      "rss_kib_at_completion": [
+        14416,
+        17488
+      ],
+      "mode": "runtime",
+      "sample": 1
+    },
+    {
+      "elapsed_seconds": 6.575619334005751,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        184,
+        177,
+        176,
+        173,
+        172,
+        176,
+        176,
+        169
+      ],
+      "rss_kib_at_completion": [
+        13008,
+        16144
+      ],
+      "mode": "baseline",
+      "sample": 1
+    },
+    {
+      "elapsed_seconds": 6.615842499973951,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        185,
+        178,
+        171,
+        180,
+        174,
+        178,
+        178,
+        182
+      ],
+      "rss_kib_at_completion": [
+        13040,
+        16320
+      ],
+      "mode": "baseline",
+      "sample": 2
+    },
+    {
+      "elapsed_seconds": 6.581913667003391,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        189,
+        189,
+        177,
+        186,
+        182,
+        179,
+        182,
+        179
+      ],
+      "rss_kib_at_completion": [
+        14336,
+        17536
+      ],
+      "mode": "runtime",
+      "sample": 2
+    },
+    {
+      "elapsed_seconds": 6.5839168340025935,
+      "completed_tasks": 8,
+      "task_duration_ms": [
+        180,
+        186,
+        178,
+        183,
+        188,
+        188,
+        184,
+        180
+      ],
+      "rss_kib_at_completion": [
+        14752,
+        17440,
+        11424
+      ],
+      "mode": "dashboard_stream",
+      "sample": 2
+    }
+  ],
+  "median_seconds": {
+    "baseline": 6.586886458011577,
+    "runtime": 6.579886624997016,
+    "dashboard_stream": 6.563436750002438
+  },
+  "binary_sha256": "bdf30e2aaed305ba20f9d259c711fa10a9138fffbf0f40164d6499988dd99895",
+  "dashboard_incremental_percent": -0.2500024078239349,
+  "limits": "Loopback native batch includes CLI/control costs; one SSE subscriber, 2-second samples, 4 worker slots, fresh SQLite/cache each trial. RSS is a point sample, not a high-water mark. No GPU or distributed throughput conclusion.",
+  "runtime_vs_baseline_percent": -0.10626922232805924,
+  "baseline_binary_sha256": "5d166e149029b060b00723e986c964af5db3ba58889fb1445c923aec11a7a52b",
+  "build_profile": "cargo release; baseline default features; monitored binary features web; both built with Rust 1.98.0",
+  "hardware": {
+    "cpu": "Apple M4",
+    "logical_cpus": 10,
+    "system_memory_bytes": 25769803776
+  },
+  "measurement_gaps": [
+    "Power state and thermal history were not separately recorded during these trials.",
+    "RSS values are point observations at completion, not high-water marks.",
+    "The fixture includes CLI submission and controller/worker polling costs."
+  ]
+}

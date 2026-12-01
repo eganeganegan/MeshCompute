@@ -95,3 +95,5 @@ python3 docs/benchmarks/monitoring.py --mesh target/release/mesh --tasks 16 --sa
 ```
 
 Build the benchmark binary with `cargo build --locked --release -p mesh --features web`. The harness compares identical native CPU batches with the gateway absent/present and one real SSE subscriber. Use `--baseline-mesh PATH --baseline-revision SHA` for a pre-monitoring release binary built with the same toolchain/profile, to measure the core monitoring change as well. Reports include environment, binary hash, source revision, dirty status, individual trials, median elapsed times, task durations and point RSS samples. Do not infer production overhead from a small fixture or use correctness-test duration as a benchmark. For browser QA, `--preview` starts a disposable real runtime and prints its ephemeral connection credentials; stop it after inspection.
+
+The [validation record](../validation/runtime-monitoring.md) lists verified revisions, platform/toolchain details, real-runtime checks, measurements and remaining verification gaps.

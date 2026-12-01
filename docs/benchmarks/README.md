@@ -129,3 +129,7 @@ See [energy, thermal and responsiveness evaluation](energy-thermal.md) for contr
 ## Collective communication
 
 See the [collective benchmark and validation guide](collectives/README.md) for CPU algorithms, Open MPI comparisons, Metal staging, failure checks and mixed ARM64/x86-64 TLS LAN runs.
+
+## Runtime monitoring
+
+Use the [monitoring comparison guide and measured report](monitoring/README.md) to compare native CPU batches before/after monitoring and with a real dashboard SSE subscriber. The harness records individual trials, source revisions, environment and process RSS without substituting synthetic telemetry.
