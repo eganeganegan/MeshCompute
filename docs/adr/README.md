@@ -17,4 +17,6 @@
 | [0013. Explicit distributed numerical partitions and precision](0013-distributed-numerical-partitions.md) | Accepted |
 | [0014. Bounded runtime monitoring and optional operator interfaces](0014-bounded-runtime-monitoring.md) | Accepted |
 
+| [0015. Shared client and language ABI](0015-shared-client-and-language-abi.md) | Accepted |
+
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.

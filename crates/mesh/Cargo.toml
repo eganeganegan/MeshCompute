@@ -13,6 +13,7 @@ tui = ["dep:ratatui", "dep:crossterm"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 
 [dependencies]
+mesh-client = { path = "../mesh-client", version = "0.1.0" }
 anyhow = "1"
 getrandom = "0.3"
 hex = "0.4"

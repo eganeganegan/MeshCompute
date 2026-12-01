@@ -1,0 +1,24 @@
+[package]
+name = "mesh-python"
+description = "Optional PyO3 stable-ABI extension for the shared MeshCompute client"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+[features]
+default = []
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module", "dep:pyo3-build-config"]
+metal = ["mesh-ffi/metal"]
+[dependencies]
+serde_json.workspace = true
+mesh-ffi = { path = "../mesh-ffi", version = "0.1.0" }
+pyo3 = { version = "=0.24.2", optional = true, features = ["abi3-py310"] }
+[lints]
+workspace = true
+
+[build-dependencies]
+pyo3-build-config = { version = "=0.24.2", optional = true }

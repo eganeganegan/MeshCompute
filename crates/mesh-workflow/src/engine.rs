@@ -921,7 +921,7 @@ fn copy_artifact(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn expand(
+pub fn expand(
     value: &str,
     plan: &WorkflowPlan,
     task: &PlannedTask,
@@ -961,7 +961,7 @@ fn expand(
     Ok(expanded)
 }
 
-pub(crate) fn safe_id(value: &str) -> String {
+pub fn safe_id(value: &str) -> String {
     value
         .chars()
         .map(|character| {

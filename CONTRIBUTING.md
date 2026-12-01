@@ -15,3 +15,5 @@ Run the relevant worker commands from the README when changing discovery or comm
 Keep default builds free of GPU SDKs. Isolate platform code behind target-specific configuration and keep unsafe code small with an explicit safety argument. Encode quantities with explicit units and distinguish unknown readings from real zero values.
 
 For significant decisions, add a numbered [ADR](docs/adr/README.md) with context, the decision, alternatives, and consequences. Update the design and changelog when a change affects users. For performance claims, include the measurement conditions and commands from the [benchmark guide](docs/benchmarks/README.md).
+
+Changes to language interfaces also require the [installed-package and cross-language process checks](bindings/README.md#validation). Keep the default workspace independent of Python headers and accelerator SDKs.

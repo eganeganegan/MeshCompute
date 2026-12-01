@@ -1,0 +1,15 @@
+name = "MeshCompute"
+uuid = "74968e9f-31eb-4f9c-943c-4e69e428413a"
+version = "1.0.0"
+[deps]
+JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+[compat]
+JSON3 = "1.14"
+julia = "1.10"
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+[targets]
+test = ["Test"]

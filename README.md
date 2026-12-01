@@ -138,6 +138,10 @@ precision, SUMMA, iterative solvers and fail-stop behavior, and
 mixed-architecture runs. Metal private-buffer residency is optional and uses
 copied CPU staging; accelerator compute kernels are not part of this milestone.
 
+## Language interfaces
+
+[Python, Julia, C and C++ installation and examples](bindings/README.md) provide authenticated cluster clients, asynchronous tasks, artifacts, explicit deployments, resumable distributed workflows and collective numerical arrays. See the [compatibility and ownership contract](docs/design/language-interfaces.md).
+
 ## Runtime monitoring
 
 Use `mesh monitor --help` for JSON cluster status, worker/resource inspection, queues, history, live logs, performance statistics, scheduler explanations and administration. Build `mesh` with `--features web,tui` for the lightweight dashboard (`mesh monitor web`) and Ratatui interface (`mesh monitor tui`). See [runtime monitoring](docs/design/runtime-monitoring.md) for authenticated access, metrics, optional OpenTelemetry, retention bounds and validation.

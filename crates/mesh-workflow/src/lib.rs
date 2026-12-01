@@ -6,7 +6,9 @@ mod ready;
 mod spec;
 mod state;
 
-pub use engine::{RunOptions, execute, request_cancellation};
+pub use engine::{
+    RunOptions, execute, expand as expand_argument, request_cancellation, safe_id as safe_task_id,
+};
 pub use plan::{GatherBinding, InputBinding, PlannedTask, WorkflowPlan};
 pub use ready::benchmark_dependencies;
 pub use spec::{

@@ -36,3 +36,40 @@ jobs:
       - run: rustup toolchain install 1.85.0 --profile minimal
       - run: cargo +1.85.0 test --locked --workspace
       - run: cargo +1.85.0 check --locked -p mesh --all-features
+
+  language-interfaces:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.10"
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9 # v2
+        with:
+          version: "1.10.14"
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: python -m pip install -r bindings/requirements-test.txt
+      - run: ruff check bindings && ruff format --check bindings
+      - run: cargo +stable clippy --locked -p mesh-python --features python --all-targets -- -D warnings
+      - run: cargo +stable build --locked -p mesh -p mesh-ffi
+      - name: Build and install the complete Python package
+        working-directory: bindings/python
+        run: |
+          maturin build --locked --interpreter python --out /tmp/mesh-wheels
+          maturin sdist --out /tmp/mesh-wheels
+          python -m pip install /tmp/mesh-wheels/*.whl
+      - run: python bindings/tests/audit_archives.py /tmp/mesh-wheels
+      - name: Instantiate the Julia LTS environment
+        run: julia --startup-file=no --project=bindings/julia -e 'using Pkg; Pkg.instantiate()'
+      - run: python bindings/tests/run.py --skip-build --python "$(which python)" --julia "$(which julia)"
+      - name: Verify native installation and examples
+        run: python bindings/tests/install_native.py --profile debug

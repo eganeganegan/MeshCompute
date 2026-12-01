@@ -8,6 +8,10 @@ use std::{
     time::Duration,
 };
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+// Each test releases ephemeral probe sockets before group admission rebinds them.
+// Isolate that reservation gap from other fixtures; ranks within each test still
+// run concurrently, including the separate-runtime teardown regression.
+static NETWORK_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 fn fixture(n: usize) -> Group {
     let ports: Vec<_> = (0..=n)
@@ -56,6 +60,7 @@ fn values(t: &Tensor) -> Vec<f64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_collective_algorithm_root_and_uneven_chunk() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     for n in [1, 2, 3, 4, 5] {
         let group = fixture(n);
         let mut tasks = vec![];
@@ -209,6 +214,7 @@ async fn every_collective_algorithm_root_and_uneven_chunk() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asynchronous_tag_and_context_matching_and_large_duplex() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     let group = fixture(2);
     let mut tasks = vec![];
     for rank in 0..2 {
@@ -257,6 +263,7 @@ async fn asynchronous_tag_and_context_matching_and_large_duplex() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mismatched_operations_and_layouts_abort_every_rank() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     for layout_mismatch in [false, true] {
         let manifest = fixture(3);
         let admitted = Arc::new(tokio::sync::Barrier::new(3));
@@ -299,6 +306,7 @@ async fn mismatched_operations_and_layouts_abort_every_rank() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_timeout_cancellation_and_dropped_future_terminate_group() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     for case in 0..4 {
         let manifest = fixture(2);
         let (left, right) = tokio::join!(join(manifest.clone(), 0), join(manifest, 1));
@@ -354,6 +362,7 @@ async fn disconnect_timeout_cancellation_and_dropped_future_terminate_group() {
 }
 #[tokio::test]
 async fn absent_member_and_invalid_admission_are_bounded() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     let manifest = fixture(2);
     let opts = Options {
         timeout: Duration::from_millis(100),
@@ -457,6 +466,7 @@ fn real_metal_private_memory_staging() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrong_capability_manifest_and_unsupported_algorithm_fail_explicitly() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     for case in 0..3 {
         let left = fixture(2);
         let mut right = left.clone();
@@ -514,6 +524,7 @@ async fn wrong_capability_manifest_and_unsupported_algorithm_fail_explicitly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reductions_support_every_portable_scalar_type() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     let group = fixture(3);
     let mut tasks = vec![];
     for rank in 0..3 {
@@ -577,6 +588,7 @@ async fn reductions_support_every_portable_scalar_type() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unmatched_message_flood_aborts_instead_of_growing_without_bound() {
+    let _fixture = NETWORK_FIXTURE.lock().await;
     let manifest = fixture(2);
     let (left, right) = tokio::join!(join(manifest.clone(), 0), join(manifest, 1));
     let a = left.communicator(0);
@@ -596,4 +608,34 @@ async fn unmatched_message_flood_aborts_instead_of_growing_without_bound() {
     .unwrap();
     assert!(sent.is_err());
     assert!(received.is_err());
+}
+
+#[test]
+fn independent_runtimes_can_exit_immediately_after_graceful_close() {
+    let _fixture = NETWORK_FIXTURE.blocking_lock();
+    for _ in 0..16 {
+        let group = fixture(2);
+        let ranks: Vec<_> = (0..2)
+            .map(|rank| {
+                let group = group.clone();
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(async {
+                        let worker = join(group, rank).await;
+                        worker.close(&options()).await.unwrap();
+                    });
+                    // Tear down this rank's scheduler and sockets immediately, as
+                    // a short-lived C or Python process does after finish().
+                    drop(runtime);
+                })
+            })
+            .collect();
+        for rank in ranks {
+            rank.join().unwrap();
+        }
+    }
 }
