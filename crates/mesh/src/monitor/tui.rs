@@ -42,6 +42,9 @@ pub(super) async fn run(client: Client, limit: u32, interval: u64) -> Result<()>
             }
         }
     });
+    // Register before entering raw mode or drawing the first frame.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut terminal = ratatui::try_init()?;
     struct Restore(tokio::task::JoinHandle<()>);
     impl Drop for Restore {
@@ -63,10 +66,17 @@ pub(super) async fn run(client: Client, limit: u32, interval: u64) -> Result<()>
         let value = latest.borrow_and_update().clone();
         terminal.draw(|f| draw(f, &value, tab, selection, scroll, &detail, &status))?;
         tokio::select! {
+            _=terminate.recv()=>break,
+            _=interrupt.recv()=>break,
             r=latest.changed()=>{if r.is_err(){break;}},
             Some(result)=message.recv()=>{detail=result;busy=false;},
             event=input.next()=>{
-                let Some(Ok(Event::Key(key)))=event else{continue;};
+                let key=match event {
+                    Some(Ok(Event::Key(key)))=>key,
+                    Some(Ok(_))=>continue,
+                    Some(Err(error))=>return Err(error.into()),
+                    None=>break,
+                };
                 if key.kind!=crossterm::event::KeyEventKind::Press{continue;}
                 match key.code {
                     KeyCode::Char('q')|KeyCode::Esc=>break,
@@ -177,15 +187,26 @@ fn draw(
         let rows = records.into_iter().map(|x| {
             if tab == 0 {
                 let cpu = if x["telemetry_stale"] == false && x["online"] == true {
-                    x["telemetry"]["cpu_utilization_percent"]["value"].to_string()
+                    x["telemetry"]["cpu_utilization_percent"]["value"]
+                        .as_f64()
+                        .map(|n| format!("{n:.1}"))
+                        .unwrap_or_else(|| "unavailable".into())
                 } else {
                     "unavailable".into()
                 };
                 Row::new(vec![
                     clean(x["name"].as_str().unwrap_or("")),
                     x["id"].as_str().unwrap_or("").chars().take(12).collect(),
-                    format!("{}/{}", x["os"], x["arch"]),
-                    format!("{}/{}", x["health"], x["mode"]),
+                    format!(
+                        "{}/{}",
+                        x["os"].as_str().unwrap_or("unavailable"),
+                        x["arch"].as_str().unwrap_or("unavailable")
+                    ),
+                    format!(
+                        "{}/{}",
+                        x["health"].as_str().unwrap_or("unavailable"),
+                        x["mode"].as_str().unwrap_or("unavailable")
+                    ),
                     cpu,
                     x["active_attempts"].to_string(),
                 ])
@@ -200,7 +221,10 @@ fn draw(
                         .chars()
                         .take(12)
                         .collect(),
-                    x["result"]["duration_ms"].to_string(),
+                    x["result"]["duration_ms"]
+                        .as_u64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "unavailable".into()),
                     clean(&x["argv"].to_string()),
                 ])
             }

@@ -1628,3 +1628,68 @@ fn monitoring_web_auth_stream_and_mutations_use_real_controller_state() {
     assert!(response.contains("text/event-stream"));
     assert!(response.contains("event: snapshot"));
 }
+
+#[cfg(feature = "tui")]
+#[test]
+fn terminal_monitor_reads_real_data_and_restores_terminal_after_quit_or_termination() {
+    let mut cluster = Cluster::new();
+    cluster.worker_with_options("terminal-worker", &["--no-benchmark"]);
+    cluster.wait_for_nodes(1);
+    let script = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, termios, time
+signal.alarm(30)
+for shutdown in ('quit', 'term'):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+    original = termios.tcgetattr(slave)
+    def session():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    process = subprocess.Popen([os.environ['MESH_BIN'], 'monitor', 'tui'], stdin=slave, stdout=slave, stderr=slave, preexec_fn=session)
+    os.close(slave)
+    try:
+        observed = bytearray()
+        deadline = time.monotonic() + 15
+        while b'terminal-worker' not in observed and time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                observed.extend(os.read(master, 65536))
+            if process.poll() is not None:
+                raise AssertionError('terminal exited early: ' + repr(bytes(observed)))
+        assert b'terminal-worker' in observed, repr(bytes(observed))
+        if shutdown == 'quit':
+            os.write(master, b'q')
+        else:
+            process.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while process.poll() is None and time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    os.read(master, 65536)
+                except OSError:
+                    break
+        exit_status=process.wait(timeout=2)
+        assert exit_status == 0, (shutdown,exit_status,bytes(observed)[-1024:])
+        restored = termios.tcgetattr(master)
+        assert restored == original, (original, restored)
+    finally:
+        os.close(master)
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+"#;
+    let output = Command::new("python3")
+        .env("MESH_BIN", BIN)
+        .env("MESH_CONTROLLER", &cluster.url)
+        .env("MESH_OPERATOR_TOKEN", OPERATOR)
+        .env_remove("MESH_CA")
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
