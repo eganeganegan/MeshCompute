@@ -1441,3 +1441,255 @@ fn energy_evaluation_cli_reports_unknown_physical_energy() {
         assert!(report["measured_total_joules"].is_null());
     }
 }
+
+#[test]
+fn monitoring_observes_live_output_attempts_admin_actions_and_durable_retention() {
+    let mut cluster = Cluster::new();
+    cluster.worker_with_options("monitored", &["--no-benchmark"]);
+    cluster.wait_for_nodes(1);
+    let status = cluster.json(&["monitor", "status", "--json"]);
+    assert_eq!(status["online_workers"], 1);
+    assert_eq!(status["workflows"]["available"], false);
+    assert_eq!(status["benchmark_history"]["available"], false);
+    let worker = status["workers"][0]["id"].as_str().unwrap().to_owned();
+    let id = cluster.submit(&[
+        "/bin/sh",
+        "-c",
+        "printf early; sleep 4; printf late; printf err >&2",
+    ]);
+    let key = id.to_string();
+    cluster.wait_for_job(id, "running");
+    wait_until(|| {
+        let logs = cluster.json(&["monitor", "logs", &key]);
+        (logs["stdout"] == "early").then_some(())
+    });
+    assert_eq!(cluster.json(&["inspect", &key])["state"], "running");
+    let explain = cluster.json(&["monitor", "explain", &key]);
+    assert!(
+        explain["explanation"]["recorded_reason"]
+            .as_str()
+            .unwrap()
+            .contains("FIFO")
+    );
+    cluster.wait_for_job(id, "succeeded");
+    let logs = cluster.json(&["monitor", "logs", &key]);
+    assert_eq!(logs["stdout"], "earlylate");
+    assert_eq!(logs["stderr"], "err");
+    let trace = cluster.json(&["monitor", "trace", &key]);
+    let events = trace["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(events[1]["execution_id"].as_str().unwrap().len() == 32);
+    assert_eq!(events[1]["execution_id"], events[2]["execution_id"]);
+    assert!(events[2]["duration_ms"].as_u64().unwrap() > 0);
+    let cursor = events.last().unwrap()["id"].as_u64().unwrap().to_string();
+    assert_eq!(
+        cluster.json(&["monitor", "drain", &worker])["mode"],
+        "draining"
+    );
+    let queued = cluster.submit(&["/bin/false"]);
+    assert_eq!(
+        cluster.json(&["inspect", &queued.to_string()])["state"],
+        "queued"
+    );
+    assert!(
+        cluster.json(&["monitor", "queue"])["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["id"] == queued)
+    );
+    cluster.json(&["monitor", "restore", &worker]);
+    cluster.wait_for_job(queued, "failed");
+    let incremental = cluster.json(&["monitor", "history", "--after-event", &cursor]);
+    assert!(
+        incremental["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["id"].as_u64().unwrap() > cursor.parse::<u64>().unwrap())
+    );
+    let invalid = cluster
+        .command()
+        .args(["monitor", "status", "--limit", "201"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    let denied = cluster
+        .command()
+        .env("MESH_OPERATOR_TOKEN", WORKER)
+        .args(["monitor", "status"])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let config = cluster.dir.join("retention.json");
+    fs::write(
+        &config,
+        r#"{"max_events":64,"log_jobs":1,"retention_ms":60000}"#,
+    )
+    .unwrap();
+    cluster.json(&["monitor", "config", "--set", config.to_str().unwrap()]);
+    wait_until(|| {
+        let logs = cluster.json(&["monitor", "logs", &key]);
+        (logs["available"] == false).then_some(())
+    });
+    cluster.restart();
+    assert_eq!(
+        cluster.json(&["monitor", "config"])["config"]["log_jobs"],
+        1
+    );
+    assert_eq!(
+        cluster.json(&["monitor", "trace", &key])["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let metrics = cluster.exec(&["monitor", "metrics"]);
+    let metrics = String::from_utf8(metrics.stdout).unwrap();
+    assert!(metrics.contains("mesh_jobs{state=\"failed\"} 1"));
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn monitoring_web_auth_stream_and_mutations_use_real_controller_state() {
+    use std::io::{Read, Write};
+    fn http(address: &str, method: &str, path: &str, token: Option<&str>) -> String {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{}\r\n",
+            token
+                .map(|t| format!("Authorization: Bearer {t}\r\n"))
+                .unwrap_or_default()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+    let mut cluster = Cluster::new();
+    cluster.worker_with_options("web-worker", &["--no-benchmark"]);
+    cluster.wait_for_nodes(1);
+    let mut child = cluster
+        .command()
+        .args(["monitor", "web", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let _gateway = Process(child);
+    let mut lines = BufReader::new(stdout).lines();
+    let url = lines.next().unwrap().unwrap();
+    let addr = url.strip_prefix("http://").unwrap();
+    assert!(http(addr, "GET", "/", None).contains("MESHCOMPUTE"));
+    assert!(http(addr, "GET", "/api/snapshot", None).starts_with("HTTP/1.1 401"));
+    let snapshot = http(addr, "GET", "/api/snapshot", Some(OPERATOR));
+    assert!(snapshot.starts_with("HTTP/1.1 200"));
+    assert!(snapshot.contains("web-worker"));
+    assert!(snapshot.contains("content-security-policy:"));
+    assert!(http(addr, "GET", "/api/metrics", Some(WORKER)).starts_with("HTTP/1.1 401"));
+    let worker = cluster.json(&["monitor", "status"])["workers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        http(
+            addr,
+            "POST",
+            &format!("/api/worker/{worker}/drain"),
+            Some(OPERATOR)
+        )
+        .contains("draining")
+    );
+    assert_eq!(
+        cluster.json(&["monitor", "worker", &worker])["workers"][0]["mode"],
+        "draining"
+    );
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {OPERATOR}\r\n\r\n"
+    )
+    .unwrap();
+    let mut bytes = [0u8; 32768];
+    let mut data = Vec::new();
+    while !String::from_utf8_lossy(&data).contains("web-worker") {
+        let n = stream.read(&mut bytes).unwrap();
+        assert!(n > 0);
+        data.extend_from_slice(&bytes[..n]);
+    }
+    let response = String::from_utf8_lossy(&data);
+    assert!(response.contains("text/event-stream"));
+    assert!(response.contains("event: snapshot"));
+}
+
+#[cfg(feature = "tui")]
+#[test]
+fn terminal_monitor_reads_real_data_and_restores_terminal_after_quit_or_termination() {
+    let mut cluster = Cluster::new();
+    cluster.worker_with_options("terminal-worker", &["--no-benchmark"]);
+    cluster.wait_for_nodes(1);
+    let script = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, termios, time
+signal.alarm(30)
+for shutdown in ('quit', 'term'):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+    original = termios.tcgetattr(slave)
+    def session():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    process = subprocess.Popen([os.environ['MESH_BIN'], 'monitor', 'tui'], stdin=slave, stdout=slave, stderr=slave, preexec_fn=session)
+    os.close(slave)
+    try:
+        observed = bytearray()
+        deadline = time.monotonic() + 15
+        while b'terminal-worker' not in observed and time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                observed.extend(os.read(master, 65536))
+            if process.poll() is not None:
+                raise AssertionError('terminal exited early: ' + repr(bytes(observed)))
+        assert b'terminal-worker' in observed, repr(bytes(observed))
+        if shutdown == 'quit':
+            os.write(master, b'q')
+        else:
+            process.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while process.poll() is None and time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    os.read(master, 65536)
+                except OSError:
+                    break
+        exit_status=process.wait(timeout=2)
+        assert exit_status == 0, (shutdown,exit_status,bytes(observed)[-1024:])
+        restored = termios.tcgetattr(master)
+        assert restored == original, (original, restored)
+    finally:
+        os.close(master)
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+"#;
+    let output = Command::new("python3")
+        .env("MESH_BIN", BIN)
+        .env("MESH_CONTROLLER", &cluster.url)
+        .env("MESH_OPERATOR_TOKEN", OPERATOR)
+        .env_remove("MESH_CA")
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -181,7 +181,7 @@ mod linux {
 
     pub(super) fn kill(path: &Path) {
         if let Err(error) = fs::write(path.join("cgroup.kill"), "1") {
-            eprintln!(
+            tracing::warn!(
                 "mesh worker: cannot kill cgroup {}: {error}",
                 path.display()
             );
@@ -198,7 +198,7 @@ mod linux {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     Err(error) => {
-                        eprintln!(
+                        tracing::warn!(
                             "mesh worker: removing cgroup {}: {error}",
                             self.path().display()
                         );
@@ -206,7 +206,7 @@ mod linux {
                     }
                 }
             }
-            eprintln!(
+            tracing::warn!(
                 "mesh worker: cgroup {} remained busy",
                 self.path().display()
             );

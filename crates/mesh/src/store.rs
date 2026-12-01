@@ -56,6 +56,8 @@ pub struct Store {
     energy: Option<mesh_scheduler::EnergyScheduler>,
 }
 
+mod monitoring;
+
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         use anyhow::{Context, bail};
@@ -94,7 +96,7 @@ impl Store {
         let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
-        } else if version > 4 {
+        } else if version > 5 {
             bail!("unsupported Mesh database schema version {version}");
         } else {
             if version < 2 {
@@ -114,6 +116,9 @@ impl Store {
         }
         if version < 4 {
             tx.execute_batch(include_str!("recovery.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("monitoring.sql"))?;
         }
         validate_recovery(&tx).context("validating persisted controller state")?;
         tx.commit()?;
@@ -140,6 +145,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        monitoring::clock(&tx, now)?;
         expire(&tx, now)?;
         let value = f(&tx, &mut self.energy)?;
         tx.commit()?;
@@ -150,6 +156,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        monitoring::clock(&tx, now)?;
         expire(&tx, now)?;
         let value = f(&tx)?;
         tx.commit()?;
@@ -157,7 +164,7 @@ impl Store {
     }
 
     pub fn maintain(&mut self, now: i64) -> Result<()> {
-        self.write(now, |_| Ok(()))
+        self.write(now, |tx| monitoring::prune(tx, now))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -408,7 +415,11 @@ impl Store {
                             }
                         }
                     }
-                    let mut placement_reason=String::new();
+                    let mut placement_reason=if task.inputs.is_empty() {
+                        "FIFO: oldest ready task compatible with available resources".to_owned()
+                    } else {
+                        "compatible worker with lowest compute-plus-transfer estimate; worker ID breaks ties".to_owned()
+                    };
                     if let Some(scheduler) = energy.as_mut() {
                         if peers.is_none() { peers = Some(placement_workers(tx,now)?); }
                         let workers=peers.as_deref().unwrap_or_default();
@@ -426,11 +437,12 @@ impl Store {
             let task = tx.query_row(
                 "UPDATE jobs SET state=?1, worker_id=?2, attempt=attempt+1, reason=?7, reservation=?4,
                     execution_id=randomblob(16),
-                    lease_until=CASE WHEN ?5 THEN ?6 END, retry_at=0, result=NULL, logs=NULL,
+                    lease_until=CASE WHEN ?5 THEN ?6 END, retry_at=0, result=NULL, logs=NULL, logs_expired=0,
                     artifact_results=NULL
                  WHERE id=?3 AND state=1 RETURNING id, state, task, attempt, reservation, execution_id",
                 params![RUNNING, id, job_id, reservation.encode_to_vec(), recovery, expires, placement_reason], assignment,
             )?;
+            tracing::info!(event="scheduler_assignment", job_id, attempt=task.attempt, execution_id=%hex::encode(&task.execution_id), worker_id=id, reason=%placement_reason);
             with_checkpoints(tx, now, id, task).map(Some)
         })
     }
@@ -497,7 +509,7 @@ impl Store {
             };
             let retry_at = if retry { retry_time(now, &task, request.attempt) } else { 0 };
             tx.execute(
-                "UPDATE jobs SET state=?1, result=?2, logs=?3, artifact_results=?4, lease_until=NULL,
+                "UPDATE jobs SET state=?1, result=?2, logs=?3, logs_expired=0, artifact_results=?4, lease_until=NULL,
                     retry_at=?5, failure=CASE WHEN ?6=0 THEN failure ELSE ?6 END, worker_id=CASE WHEN ?1=1 THEN NULL ELSE worker_id END,
                     reservation=CASE WHEN ?1=1 THEN NULL ELSE reservation END,
                     reason=CASE WHEN ?1=1 THEN 'retry scheduled after failure' ELSE reason END
@@ -510,6 +522,8 @@ impl Store {
                 "INSERT INTO report_receipts VALUES (?1,?2,?3,?4,?5)",
                 params![job_id, request.attempt, id, session, fingerprint.as_slice()],
             )?;
+            tx.execute("UPDATE monitor_events SET duration_ms=?1,failure=?3,exit_code=?4,signal=?5,error=substr(?6,1,8192) WHERE id=(SELECT max(id) FROM monitor_events WHERE job_id=?2)",params![summary.duration_ms,job_id,failure as i32,summary.exit_code,summary.signal,summary.error])?;
+            tracing::info!(event="task_report", job_id, attempt=request.attempt, execution_id=%hex::encode(&request.execution_id), worker_id=id, state=next as i32, duration_ms=summary.duration_ms);
             Ok((next == JobState::Succeeded && summary.duration_ms > 0).then(|| (energy_task_class(&task),summary.duration_ms)))
         })?;
         if let (Some(scheduler), Some((class, duration))) = (&mut self.energy, observation) {
@@ -584,9 +598,11 @@ impl Store {
 
     pub fn logs(&mut self, now: i64, id: i64) -> Result<JobLogs> {
         self.write(now, |tx| {
-            tx.query_row("SELECT logs FROM jobs WHERE id=?1", [id], |row| {
-                optional_message(row, 0)
-            })
+            tx.query_row(
+                "SELECT CASE WHEN logs_expired=0 THEN logs END FROM jobs WHERE id=?1",
+                [id],
+                |row| optional_message(row, 0),
+            )
             .optional()?
             .ok_or(Error::Rpc(Code::NotFound, "unknown job"))?
             .ok_or(Error::Rpc(

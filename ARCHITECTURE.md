@@ -39,6 +39,8 @@ flowchart TD
 - The [runtime guide](docs/design/native-runtime.md) describes worker enrollment, TLS, and job transitions. The [fault tolerance guide](docs/design/fault-tolerance.md) describes retries, checkpointing, and worker maintenance. The [hardware and resources guide](docs/design/hardware-resources.md) describes discovery, calibration, admission, and optional Linux enforcement.
 - The [execution backend guide](docs/design/execution-backends.md) defines backend ABI v1, portable and accelerator isolation, memory ownership, synchronization, numerical contracts, and the extension process. Multi-implementation selection is controller-independent; the existing `mesh.v1` distributed task remains a native command until a later additive wire revision carries workload bundles.
 
+The [runtime monitoring guide](docs/design/runtime-monitoring.md) documents authenticated JSON inspection, bounded transition history and log retention, optional Ratatui and Axum/SSE interfaces, Prometheus export, and sampled OpenTelemetry task spans. The web gateway reads controller state; optional local workflow and benchmark sources are explicitly labeled.
+
 ## Planned subsystems
 
 ### Data, reproducibility, and security
@@ -48,6 +50,7 @@ flowchart TD
 - Workflow definitions should capture dependency edges, input digests, backend constraints, seed and parameters where applicable, and environment provenance. Track the selected backend and toolchain for each attempt. Numerical agreement across backends requires explicit tolerances and validation.
 - Expand current worker and operator authentication with managed enrollment and credential rotation. Keep future artifact access within explicit trust boundaries. Define execution isolation requirements for each new backend.
 - Python/PyO3 and Julia/C/C++ interfaces share the Rust client and request engine. The [language contract](docs/design/language-interfaces.md) defines explicit deployment, ABI ownership, async cancellation and client-driven workflow recovery. Controller-owned workflow orchestration remains planned.
+- The optional Axum monitoring gateway uses embedded buildless JavaScript and CSS to avoid a frontend build/runtime dependency.
 
 ### Performance envelope
 

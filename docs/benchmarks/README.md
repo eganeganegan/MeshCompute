@@ -135,3 +135,7 @@ See the [collective benchmark and validation guide](collectives/README.md) for C
 See the [binding overhead guide](languages/README.md) for reproducible local
 Rust/C++/PyO3/Julia measurements, payload size sensitivity, ownership copies and
 cooperative polling costs. These measure API boundaries rather than network speedup.
+
+## Runtime monitoring
+
+Use the [monitoring comparison guide and measured report](monitoring/README.md) to compare native CPU batches before/after monitoring and with a real dashboard SSE subscriber. The harness records individual trials, source revisions, environment and process RSS without substituting synthetic telemetry.

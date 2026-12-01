@@ -3,6 +3,8 @@ mod cli;
 mod controller;
 mod enforcement;
 mod execution;
+mod monitor;
+mod observability;
 mod resources;
 mod store;
 mod worker;
@@ -19,6 +21,13 @@ const MAX_LOG_BYTES: usize = 64 * 1024;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    let _telemetry = match observability::init() {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("mesh: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     match cli::run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

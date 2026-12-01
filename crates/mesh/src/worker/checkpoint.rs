@@ -27,7 +27,7 @@ pub(super) async fn resume_from_checkpoint(
         let _pin = match transfer.download(descriptor.clone(), lease).await {
             Ok((pin, _)) => pin,
             Err(error) if transfer_failure(&error) == FailureClass::Integrity => {
-                eprintln!(
+                tracing::warn!(
                     "mesh worker: skipping unavailable checkpoint {}: {error:#}",
                     descriptor.digest
                 );
@@ -55,7 +55,7 @@ pub(super) async fn resume_from_checkpoint(
                     std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound
                 ) =>
             {
-                eprintln!(
+                tracing::warn!(
                     "mesh worker: skipping invalid checkpoint {}: {error}",
                     artifact.digest
                 );
@@ -105,11 +105,11 @@ pub(super) async fn publish_checkpoints(
             Ok(Ok(None)) => continue,
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Ok(Err(error)) => {
-                eprintln!("mesh worker: checkpoint discovery: {error}");
+                tracing::warn!("mesh worker: checkpoint discovery: {error}");
                 continue;
             }
             Err(error) => {
-                eprintln!("mesh worker: checkpoint discovery task: {error}");
+                tracing::warn!("mesh worker: checkpoint discovery task: {error}");
                 continue;
             }
         };
@@ -120,7 +120,7 @@ pub(super) async fn publish_checkpoints(
         let artifact = match transfer.publish(store, descriptor, lease).await {
             Ok(artifact) => artifact,
             Err(error) => {
-                eprintln!("mesh worker: checkpoint upload: {error:#}");
+                tracing::warn!("mesh worker: checkpoint upload: {error:#}");
                 continue;
             }
         };
@@ -137,7 +137,7 @@ pub(super) async fn publish_checkpoints(
                 last_generation = Some(generation);
                 latest = Some(artifact.digest);
             }
-            Err(error) => eprintln!("mesh worker: checkpoint publication: {error:#}"),
+            Err(error) => tracing::warn!("mesh worker: checkpoint publication: {error:#}"),
         }
     }
 }

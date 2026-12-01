@@ -10,6 +10,7 @@ service WorkerService {
   rpc Disconnect(DisconnectRequest) returns (Ack);
   rpc PublishCheckpoint(PublishCheckpointRequest) returns (Ack);
   rpc Probe(ProbeRequest) returns (ProbeResponse);
+  rpc PublishLogs(LiveLogUpdate) returns (Ack);
 }
 
 service OperatorService {
@@ -21,6 +22,27 @@ service OperatorService {
   rpc Cancel(JobRequest) returns (Job);
   rpc ListWorkers(ListWorkersRequest) returns (WorkerList);
   rpc SetWorkerMode(SetWorkerModeRequest) returns (Worker);
+  rpc Monitor(MonitorRequest) returns (MonitorResponse);
+  rpc ConfigureMonitoring(MonitorConfiguration) returns (MonitorResponse);
+}
+
+// Additive monitoring v1: bounded JSON records, never raw task payloads.
+message MonitorRequest {
+  string topic = 1;
+  uint64 job_id = 2;
+  string worker_id = 3;
+  uint64 after_event_id = 4;
+  uint64 before_job_id = 5;
+  uint32 limit = 6;
+}
+message MonitorResponse { bytes json = 1; }
+message MonitorConfiguration { bytes json = 1; }
+message LiveLogUpdate {
+  WorkerCredentials credentials = 1;
+  uint64 job_id = 2;
+  uint32 attempt = 3;
+  bytes execution_id = 4;
+  JobLogs logs = 5;
 }
 
 // Large artifact bytes use a separate streaming service so they never pass
@@ -34,6 +56,7 @@ service ArtifactService {
 
 message Ack {}
 message ControllerFeatures {
+  uint32 monitoring_protocol = 4;
   uint32 resource_protocol = 1;
   uint32 artifact_protocol = 2;
   uint32 recovery_protocol = 3;
