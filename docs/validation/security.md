@@ -7,10 +7,10 @@ native trusted-pool operation, library isolation, and remaining hostile-user gap
 This is a source review with automated regression testing, not independent penetration
 testing. No performance benchmark or zero-vulnerability guarantee is claimed.
 
-The implementation is on `feat/runtime-security`; the verified implementation
-revision and final platform results are recorded below after commit and Linux checks.
-No changes are made in the authoritative Linux checkout until the macOS revision is
-committed and pushed, then fetched and checked for exact equality.
+The runtime implementation is commit `efc13f80640a68f14036d690c69e10e3e9336308`
+on `feat/runtime-security`. It was committed and pushed from macOS, then fetched
+and checked for exact revision equality on Mint before Linux checks. Subsequent
+verification-only changes do not change that runtime implementation.
 
 ## Reproduction
 
@@ -98,4 +98,76 @@ revision: `8b46c1ad6c00f8bf237b4b12a64652364eb3b2e8`.
 
 ## Final platform record
 
-Pending final committed-revision verification; results are updated in the verification commit.
+Runtime revision: `efc13f80640a68f14036d690c69e10e3e9336308`.
+
+macOS environment:
+
+```text
+Darwin Mac.lan 27.0.0 Darwin Kernel Version 27.0.0:
+Tue Aug 11 21:02:57 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T8132 arm64
+rustc 1.98.0 (88d9e12ae 2026-08-18), aarch64-apple-darwin, LLVM 22.1.8
+cargo 1.98.0 (797e8a9bc 2026-08-05)
+```
+
+| macOS check | Result |
+| --- | --- |
+| Locked workspace fmt / Clippy / test / build | Passed; 161 tests, one ignored dispatch benchmark. |
+| Mesh all-features Clippy / tests | Passed; 59 tests, one ignored benchmark. |
+| PyO3 feature Clippy | Passed. |
+| Rust 1.89 locked workspace check | Passed. |
+| Main and fuzz lockfile audits with `--deny unsound` | Passed; no vulnerability or unsoundness advisories; maintenance warnings above remain. |
+| Installed Python/C/C++/Julia harness | Passed, including all four mixed-language pairs. Python 3.11.9, Julia 1.13.1, maturin 1.16.0, NumPy 2.1.3. |
+| Ruff check / format for bindings and tools | Passed. |
+| Independent release builds / test signing / tamper rejection | Passed using Rust 1.98.0 and an ephemeral Ed25519 key; key removed afterward. |
+
+Cargo checks used `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+CARGO_INCREMENTAL=0` to limit build output size; checks and assertions were unchanged.
+The installed wheel used `MACOSX_DEPLOYMENT_TARGET=12.0`. Release archive:
+`mesh-efc13f80640a-aarch64-apple-darwin.tar.gz`, SHA-256
+`b581d160677b955b0721b102cfa70611cd764b516d8568b8a180a3b516ce156b`.
+Both independent builds matched byte-for-byte; the archive contained only `mesh`,
+`mesh-worker` and build metadata, and the extracted executable ran. A test SSH
+signature verified and modified checksum data failed verification. This is not a
+production-signed or notarized release.
+
+Mint environment observed at the same revision:
+
+```text
+Linux Mint 22.3 (Zena), x86-64
+Linux bioluvr 7.0.0-43-generic #43~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC
+Sat Oct 31 06:52:47 UTC 2 x86_64 x86_64 x86_64 GNU/Linux
+rustc 1.100.1 (20ddd0171 2026-11-25), x86_64-unknown-linux-gnu, LLVM 23.1.5
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+```
+
+| Mint check | Observed result |
+| --- | --- |
+| Locked workspace fmt / Clippy | Passed. Cargo emitted a default-feature unused-dependency manifest warning for mesh-python; Clippy's required command exited successfully. |
+| `cargo test --locked --workspace` | Failed (exit 101). Detailed failure remains in `/tmp/mesh-security-linux-tests.log` on Mint and still requires diagnosis. |
+| Workspace build / optional-interface checks from the same validation sequence | Not completed: the sequence stopped on the test failure. |
+| Separate installed Python/C/C++/Julia harness | Passed, including four mixed-language pairs; Python 3.12.3 and Julia 1.10.14. |
+| Separate worker inspection / Ruff checks | Passed. |
+| Physical runtime LAN mTLS check | Pending: Mint subsequently stopped responding to SSH. |
+
+Linux verification is **not complete**. After the interrupted session, SSH to
+`anthony@mint-lan` (192.168.1.38) timed out and then returned `Host is down`.
+Bring that host online, inspect the failure, make any source fix on macOS, rerun
+local checks, commit/push a new revision, then fast-forward Mint and rerun the
+required commands. Never interpret the passing language harness as a replacement
+for the failing workspace check. No Linux source changes were made.
+
+The repeatable physical runtime test is:
+
+```sh
+python3 tools/security_lan.py --remote anthony@mint-lan \
+  --remote-repo /home/anthony/MeshCompute --hostname mint-lan \
+  --output /tmp/mesh-security-lan.json
+```
+
+Build the same clean pushed revision on both hosts first. The driver issues
+short-lived test certificates and private per-worker enrollment credentials,
+starts a managed remote controller, enrolls one worker on each host, runs
+platform-targeted commands, rejects missing certificates/invalid tokens and cleans
+up its test processes and secrets. It has passed local static/help checks; its
+physical run remains unverified until Mint returns. Neither real Linux container
+containment nor delegated cgroup enforcement was exercised in this session.
