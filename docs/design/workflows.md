@@ -15,9 +15,9 @@ cargo run --locked -p mesh-workflow -- cancel /tmp/mesh-docking
 
 `submit` runs in the foreground. A second process can write the durable cancellation request with `cancel`. Repeating `submit` with the same definition and run directory is a recovery operation: the engine verifies successful output hashes and does not recompute valid completed tasks. It resets interrupted, failed, blocked, cancelled, or hash-invalid tasks and schedules them from the first unsatisfied dependency.
 
-A run directory accepts one `submit` driver at a time. `inspect` and `cancel` remain available while the driver holds the lock. On macOS and Linux, cancellation stops running task process groups. If the driver is hard-killed, an existing subprocess can survive in its previous workspace. Resubmission isolates new attempts from that workspace. Native commands run under the user's account and may repeat external effects on retry.
+A run directory accepts one `submit` driver at a time. `inspect` and `cancel` remain available while the driver holds the lock. On macOS and Linux, `cancel`, Ctrl-C, and SIGTERM stop active task process groups. If the driver is hard-killed, an existing subprocess can survive in its previous workspace. Resubmission isolates new attempts from that workspace. Native commands run under the user's account and may repeat external effects on retry.
 
-Every attempt gets a fresh working directory. Declared inputs are restaged and verified against their recorded hashes. On successful exit the driver verifies declared outputs before committing them. Find published outputs through `tasks.<id>.outputs.<name>.path` in `mesh-workflow inspect`; paths are relative to the run directory and can change when a task reruns. Version 1 run state and previously published output paths remain readable. Workspaces and stdout/stderr files remain on disk for diagnosis.
+Every attempt gets a fresh working directory. Declared inputs are restaged and verified against their recorded hashes. On successful exit the driver verifies declared outputs before committing them. Find published outputs through `tasks.<id>.outputs.<name>.path` in `mesh-workflow inspect`. Paths are relative to the run directory and can change when a task reruns. Version 1 run state and previously published output paths remain readable. Workspaces and stdout/stderr files remain on disk for diagnosis.
 
 ## Format version 1
 
@@ -65,6 +65,4 @@ cargo run --locked --release -p mesh-workflow -- benchmark --tasks 80 --width 8 
 
 The execution benchmark adds native process launch and polling, log and provenance creation, and durable state writes. It runs the binary's version command for each task in a fresh temporary directory. Record the source revision, command, JSON output, compiler, operating system, CPU, memory, filesystem, and power state.
 
-See the [Linux Mint measurements](../benchmarks/workflow-dag.md) for the measured overhead and verification details.
-
-Attempt setup copies inputs and hashes the staged bytes for each attempt. The execution benchmark has no input or output artifacts. For data-heavy tasks, account for repeated copies and disk space for prior workspaces.
+Attempt setup copies inputs and hashes the staged bytes for each attempt. For data-heavy tasks, account for repeated copies and disk space for prior workspaces. See the [workflow measurements](../benchmarks/workflow-dag.md#local-attempt-recovery) for native execution and input staging costs.

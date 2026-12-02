@@ -24,4 +24,4 @@ Embedding a domain-specific language for one scientific field would make other w
 
 The strict schema rejects unknown fields and incompatible versions early. Scatter and sweep expansion can grow graphs multiplicatively, so validation and scheduling overhead are benchmarked separately. Native execution is immediately useful and reproducible, while distributed controller submission remains a backend integration rather than a format change. Durable state contains paths and provenance and therefore should be protected as operational metadata.
 
-[ADR 0017](0017-local-workflow-attempt-recovery.md) defines ownership of a local run, isolation between attempts, and recovery from committed artifacts.
+The local run ownership, attempt isolation, and committed artifact recovery rules are defined in [ADR 0017](0017-local-workflow-attempt-recovery.md).
