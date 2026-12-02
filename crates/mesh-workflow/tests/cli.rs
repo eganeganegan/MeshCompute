@@ -260,6 +260,33 @@ tasks:
 }
 
 #[test]
+fn foreground_interrupt_and_termination_cancel_the_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(
+        root.join("workflow.yaml"),
+        r#"
+version: "1"
+name: foreground-cancellation
+tasks:
+  produce:
+    command: [sh, -c, 'touch ../../../../../started; exec sleep 5']
+"#,
+    )
+    .unwrap();
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut driver = command(root, SUBMIT).stdout(Stdio::null()).spawn().unwrap();
+        wait_for(&root.join("started"));
+        // SAFETY: the child remains unreaped and its PID identifies the workflow CLI.
+        assert_eq!(unsafe { libc::kill(driver.id() as libc::pid_t, signal) }, 0);
+        assert_eq!(driver.wait().unwrap().code(), Some(1));
+        let state = WorkflowRunState::load(&root.join("run")).unwrap();
+        assert_eq!(state.tasks["produce"].status, TaskStatus::Cancelled);
+        fs::remove_file(root.join("started")).unwrap();
+    }
+}
+
+#[test]
 fn recovery_reads_a_committed_output_from_a_legacy_run() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

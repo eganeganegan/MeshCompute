@@ -93,15 +93,18 @@ impl Drop for RunLock {
     }
 }
 
-struct RunControl {
+struct RunControl<'a> {
     directory: PathBuf,
     cancel_path: PathBuf,
     abort: AtomicBool,
+    cancellation: &'a AtomicBool,
 }
 
-impl RunControl {
+impl RunControl<'_> {
     fn stopping(&self) -> bool {
-        self.abort.load(Ordering::Acquire) || self.cancel_path.exists()
+        self.abort.load(Ordering::Acquire)
+            || self.cancellation.load(Ordering::Acquire)
+            || self.cancel_path.exists()
     }
 }
 
@@ -110,7 +113,16 @@ struct SavedCheckpoint {
     artifact: ArtifactRecord,
 }
 
-pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRunState> {
+pub fn execute(plan: WorkflowPlan, options: RunOptions) -> Result<WorkflowRunState> {
+    execute_with_cancellation(plan, options, &AtomicBool::new(false))
+}
+
+/// Execute synchronously and observe both the run-directory marker and a caller's shutdown flag.
+pub fn execute_with_cancellation(
+    plan: WorkflowPlan,
+    mut options: RunOptions,
+    cancellation: &AtomicBool,
+) -> Result<WorkflowRunState> {
     ensure!(options.max_parallel > 0, "max_parallel must be positive");
     fs::create_dir_all(&options.run_directory)
         .with_context(|| format!("creating {}", options.run_directory.display()))?;
@@ -165,6 +177,7 @@ pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRu
         directory: options.run_directory,
         cancel_path,
         abort: AtomicBool::new(false),
+        cancellation,
     };
     thread::scope(|scope| {
         let result = execute_tasks(
@@ -185,7 +198,7 @@ pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRu
 fn execute_tasks<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
     plan: &'scope WorkflowPlan,
-    control: &'scope RunControl,
+    control: &'scope RunControl<'_>,
     cache_directory: Option<&'scope Path>,
     max_parallel: usize,
     mut state: WorkflowRunState,
@@ -393,7 +406,7 @@ fn recover_state(
 fn run_task(
     plan: &WorkflowPlan,
     id: &str,
-    control: &RunControl,
+    control: &RunControl<'_>,
     cache_directory: Option<&Path>,
     inputs: &[StagedInput],
     saved_checkpoint: Option<SavedCheckpoint>,
@@ -567,7 +580,7 @@ fn run_command(
     command: &[String],
     work_directory: &Path,
     task_directory: &Path,
-    control: &RunControl,
+    control: &RunControl<'_>,
     attempt: u32,
 ) -> Result<i32> {
     ensure!(!command.is_empty(), "task command is empty");

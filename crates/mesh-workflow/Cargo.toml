@@ -17,6 +17,7 @@ tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+signal-hook = "0.3"
 
 [lints]
 workspace = true
