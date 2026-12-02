@@ -93,7 +93,7 @@ revision: `8b46c1ad6c00f8bf237b4b12a64652364eb3b2e8`.
 - Local Wasm/container backends are not distributed sandbox dispatch. Wasm compilation needs external CPU/RSS confinement for hostile modules.
 - No per-certificate CRL/OCSP or hot TLS reload; rotate certificates/CA with restart and use live token revocation.
 - Database/history, staging, inode/lock-file, native process/network and volumetric DoS limits require service/filesystem/firewall controls.
-- Linux ARM64 and real Linux container containment are not verified in this session. Neither Docker nor Podman is installed on the authoritative Mint host. macOS native execution is not a substitute for container containment evidence.
+- Linux ARM64 is covered by the passing CI matrix linked below. Real Linux container containment remains unverified: neither Docker nor Podman is installed on the authoritative Mint host. macOS native execution is not a substitute for container containment evidence.
 - No production signing key or Apple notarization identity is provisioned. Release packaging/signature validation can be tested with an ephemeral key without publishing a release.
 
 ## Initial platform record
@@ -169,8 +169,8 @@ short-lived test certificates and private per-worker enrollment credentials,
 starts a managed remote controller, enrolls one worker on each host, runs
 platform-targeted commands, rejects missing certificates/invalid tokens and cleans
 up its test processes and secrets. It has passed local static/help checks; its
-physical run remains unverified until Mint returns. Neither real Linux container
-containment nor delegated cgroup enforcement was exercised in this session.
+physical run was initially blocked; the successful run is recorded below. Neither
+real Linux container containment nor delegated cgroup enforcement was exercised.
 
 
 ## CI race fixes
@@ -203,7 +203,19 @@ these are stress checks, not performance benchmarks. Rust 1.89 workspace check a
 all eight Metal-enabled numerical integration tests passed on macOS. No CI matrix,
 retry policy, test assertion, deadline, hook or warning check was weakened.
 
-The host has returned online. These results supersede the earlier interrupted Mint
-run above. Physical LAN validation and the new GitHub Actions runs are being completed.
+The host returned online, and these results supersede the earlier interrupted Mint
+run. At `e031a74040cf5f092e34b7581e56ea6751e51e58`, both
+[Rust CI](https://github.com/eganeganegan/MeshCompute/actions/runs/46973604350) and
+[Runtime security](https://github.com/eganeganegan/MeshCompute/actions/runs/46973604357)
+passed. This includes macOS, Linux x86-64/ARM64, minimum Rust, installed language
+interfaces, dependency auditing and fuzz smoke checks.
+
+At `14fac7769ee42b8aff17363939e351d5e106449c`, the full locked workspace fmt/Clippy/test/build sequence was again confirmed on
+Mint (164 Linux workspace tests).
+The physical LAN test also passed: a managed Mint controller enrolled one macOS and
+one Linux worker, executed one platform-targeted task on each, and rejected invalid
+tokens and missing client certificates. The sanitized [LAN evidence](security-lan.json)
+records the exact revision, command, environments, checks and successful job states;
+it contains no credentials. Test processes and private credentials were removed.
 The LAN driver accepts a resolvable DNS name or IPv4 address, not an SSH-only alias;
 it issues the matching DNS/IP certificate SAN and reports subprocess diagnostics.
