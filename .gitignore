@@ -1,2 +1,62 @@
-/target/
+# Rust, native, and package build outputs.
+target/
+build/
+dist/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.whl
+*.egg-info/
+
+# Controller artifact stores and worker caches.
+mesh-artifacts/
+.mesh-cache/
+
+# Local controller databases, locks, and SQLite sidecars.
+# Anchor these to the checkout root so nested database fixtures remain usable.
+/*.db
+/*.db.lock
+/*.db-wal
+/*.db-shm
+/*.db-journal
+/*.sqlite
+/*.sqlite.lock
+/*.sqlite-wal
+/*.sqlite-shm
+/*.sqlite-journal
+/*.sqlite3
+/*.sqlite3.lock
+/*.sqlite3-wal
+/*.sqlite3-shm
+/*.sqlite3-journal
+
+# Local logs and private runtime configuration.
+/logs/
+/*.log
+.env
+.env.*
+!.env.example
+!.env.sample
+*.key
+*-key.pem
+*_key.pem
+
+# Python environments and generated caches.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Personal editor and operating-system files.
+.vscode/
+.idea/
 .DS_Store
+*.swp
+*.swo
+*~
