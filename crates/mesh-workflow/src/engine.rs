@@ -1,10 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::Arc,
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
@@ -19,7 +19,7 @@ use crate::{
     ready::ReadyQueue,
     state::{
         ArtifactRecord, AttemptRecord, CANCEL_FILE, STATE_FILE, TaskProvenance, TaskStatus,
-        WorkflowRunState, WorkflowStatus, now_ms,
+        WorkflowRunState, WorkflowStatus, now_ms, write_json_atomic,
     },
 };
 
@@ -58,20 +58,70 @@ struct CacheManifest {
     provenance: TaskProvenance,
 }
 
+struct RunLock(fs::File);
+
+impl RunLock {
+    fn acquire(directory: &Path) -> Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let path = directory.join(".workflow.lock");
+        let file = options
+            .open(&path)
+            .with_context(|| format!("opening workflow driver lock {}", path.display()))?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "workflow driver lock must be a regular file"
+        );
+        file.try_lock().with_context(|| {
+            format!("acquiring workflow driver lock in {}", directory.display())
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // Release before close in case a concurrent fork still holds the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+struct RunControl {
+    directory: PathBuf,
+    cancel_path: PathBuf,
+    abort: AtomicBool,
+}
+
+impl RunControl {
+    fn stopping(&self) -> bool {
+        self.abort.load(Ordering::Acquire) || self.cancel_path.exists()
+    }
+}
+
+struct SavedCheckpoint {
+    signature: String,
+    artifact: ArtifactRecord,
+}
+
 pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRunState> {
     ensure!(options.max_parallel > 0, "max_parallel must be positive");
     fs::create_dir_all(&options.run_directory)
         .with_context(|| format!("creating {}", options.run_directory.display()))?;
     options.run_directory = options.run_directory.canonicalize()?;
+    let _lock = RunLock::acquire(&options.run_directory)?;
     fs::create_dir_all(options.run_directory.join("tasks"))?;
     fs::create_dir_all(options.run_directory.join("provenance"))?;
     let cancel_path = options.run_directory.join(CANCEL_FILE);
-    if cancel_path.exists() {
-        fs::remove_file(&cancel_path).context("removing stale cancellation request")?;
-    }
-
     let input_artifacts = hash_workflow_inputs(&plan)?;
     let state_path = options.run_directory.join(STATE_FILE);
+    let mut checkpoints = BTreeMap::new();
     let mut state = if state_path.exists() {
         let mut state = WorkflowRunState::load(&options.run_directory)?;
         ensure!(
@@ -80,22 +130,73 @@ pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRu
             state.workflow_hash,
             plan.workflow_hash
         );
+        for (id, task) in &state.tasks {
+            if matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled)
+                && let Some(signature) = &task.execution_signature
+                && let Some(artifact) = task
+                    .attempts
+                    .iter()
+                    .rev()
+                    .find_map(|a| a.checkpoint.as_ref())
+                && Path::new(&artifact.path).starts_with(Path::new("tasks").join(safe_id(id)))
+            {
+                checkpoints.insert(
+                    id.clone(),
+                    SavedCheckpoint {
+                        signature: signature.clone(),
+                        artifact: artifact.clone(),
+                    },
+                );
+            }
+        }
         recover_state(&plan, &options.run_directory, &input_artifacts, &mut state)?;
         state
     } else {
         WorkflowRunState::new(&plan)
     };
+    if cancel_path.exists() {
+        fs::remove_file(&cancel_path).context("removing stale cancellation request")?;
+    }
     state.input_artifacts = input_artifacts;
     state.status = WorkflowStatus::Running;
     state.save(&options.run_directory)?;
 
-    let plan = Arc::new(plan);
-    let mut queue = ReadyQueue::new(&plan, |id| state.tasks[id].status.satisfies_dependency());
-    let mut running = BTreeMap::<String, thread::JoinHandle<Result<TaskResult>>>::new();
+    let control = RunControl {
+        directory: options.run_directory,
+        cancel_path,
+        abort: AtomicBool::new(false),
+    };
+    thread::scope(|scope| {
+        let result = execute_tasks(
+            scope,
+            &plan,
+            &control,
+            options.cache_directory.as_deref(),
+            options.max_parallel,
+            state,
+            checkpoints,
+        );
+        // Scoped threads finish before the run lock is released, including on write errors.
+        control.abort.store(true, Ordering::Release);
+        result
+    })
+}
+
+fn execute_tasks<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    plan: &'scope WorkflowPlan,
+    control: &'scope RunControl,
+    cache_directory: Option<&'scope Path>,
+    max_parallel: usize,
+    mut state: WorkflowRunState,
+    mut checkpoints: BTreeMap<String, SavedCheckpoint>,
+) -> Result<WorkflowRunState> {
+    let mut queue = ReadyQueue::new(plan, |id| state.tasks[id].status.satisfies_dependency());
+    let mut running = BTreeMap::new();
     let mut cancelled = false;
     loop {
         let mut changed = false;
-        if !cancelled && cancel_path.exists() {
+        if !cancelled && control.stopping() {
             cancelled = true;
             changed = true;
             for task in state.tasks.values_mut() {
@@ -106,32 +207,31 @@ pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRu
             }
         }
 
-        while !cancelled && running.len() < options.max_parallel {
+        while !cancelled && running.len() < max_parallel {
             let Some(id) = queue.pop().map(str::to_owned) else {
                 break;
             };
             changed = true;
             state.tasks.get_mut(&id).expect("known task").status = TaskStatus::Running;
-            let plan = Arc::clone(&plan);
-            let run_directory = options.run_directory.clone();
-            let cache_directory = options.cache_directory.clone();
-            let input_artifacts = state.input_artifacts.clone();
+            let inputs = task_inputs(plan, &plan.tasks[&id], &state, &control.directory);
+            let checkpoint = checkpoints.remove(&id);
             let task_id = id.clone();
             running.insert(
                 id,
-                thread::spawn(move || {
+                thread::Builder::new().spawn_scoped(scope, move || {
                     run_task(
-                        &plan,
+                        plan,
                         &task_id,
-                        &run_directory,
-                        cache_directory.as_deref(),
-                        &input_artifacts,
+                        control,
+                        cache_directory,
+                        &inputs?,
+                        checkpoint,
                     )
-                }),
+                })?,
             );
         }
         if changed {
-            state.save(&options.run_directory)?;
+            state.save(&control.directory)?;
         }
 
         let finished = running
@@ -154,15 +254,15 @@ pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRu
                     task_state.outputs = result.outputs;
                     task_state.error = result.error;
                     write_json_atomic(
-                        &options
-                            .run_directory
+                        &control
+                            .directory
                             .join("provenance")
                             .join(format!("{}.json", safe_id(&result.id))),
                         &result.provenance,
                     )?;
                 }
                 Err(error) => {
-                    task_state.status = if cancel_path.exists() {
+                    task_state.status = if control.stopping() {
                         TaskStatus::Cancelled
                     } else {
                         TaskStatus::Failed
@@ -181,7 +281,7 @@ pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRu
             }
         }
         if completed {
-            state.save(&options.run_directory)?;
+            state.save(&control.directory)?;
         }
 
         if running.is_empty() && (cancelled || !queue.has_ready()) {
@@ -203,7 +303,7 @@ pub fn execute(plan: WorkflowPlan, mut options: RunOptions) -> Result<WorkflowRu
             } else {
                 WorkflowStatus::Succeeded
             };
-            state.save(&options.run_directory)?;
+            state.save(&control.directory)?;
             return Ok(state);
         }
         if !completed {
@@ -249,7 +349,11 @@ fn recover_state(
         });
         let valid = !inputs_changed
             && matches!(previous.status, TaskStatus::Succeeded | TaskStatus::Cached)
-            && outputs_valid(&previous.outputs, run_directory)?;
+            && previous.outputs.keys().eq(task.definition.outputs.keys())
+            && previous
+                .outputs
+                .values()
+                .all(|record| verified_path(record, run_directory).is_some());
         if valid || previous.status == TaskStatus::Skipped {
             continue;
         }
@@ -289,103 +393,115 @@ fn recover_state(
 fn run_task(
     plan: &WorkflowPlan,
     id: &str,
-    run_directory: &Path,
+    control: &RunControl,
     cache_directory: Option<&Path>,
-    workflow_inputs: &BTreeMap<String, ArtifactRecord>,
+    inputs: &[StagedInput],
+    saved_checkpoint: Option<SavedCheckpoint>,
 ) -> Result<TaskResult> {
     let task = &plan.tasks[id];
     validate_native_compatibility(task)?;
-    let task_directory = run_directory.join("tasks").join(safe_id(id));
-    let work_directory = task_directory.join("work");
-    fs::create_dir_all(&work_directory)?;
-    let input_hashes = stage_inputs(plan, task, run_directory, &work_directory, workflow_inputs)?;
-    let signature = execution_signature(plan, task, &input_hashes)?;
-
-    if task.definition.cache.enabled
-        && let Some(cache) = cache_directory
-        && restore_cache(task, &work_directory, cache, &signature)?
-    {
-        let outputs = collect_outputs(task, run_directory, &work_directory)?;
-        let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
-        return Ok(TaskResult {
-            id: id.to_owned(),
-            status: TaskStatus::Cached,
-            attempts: Vec::new(),
-            signature,
-            outputs,
-            error: None,
-            provenance,
-        });
-    }
-
+    let task_directory = control.directory.join("tasks").join(safe_id(id));
+    fs::create_dir_all(&task_directory)?;
+    let signature_inputs = inputs
+        .iter()
+        .map(|input| (input.name.clone(), input.artifact.digest.clone()))
+        .collect();
+    let signature = execution_signature(plan, task, &signature_inputs)?;
+    let mut checkpoint = saved_checkpoint
+        .filter(|saved| saved.signature == signature)
+        .map(|saved| saved.artifact);
     let mut attempts = Vec::new();
-    let mut final_error = None;
+
     for attempt in 1..=task.definition.retry.max_attempts {
-        let started_at_ms = now_ms();
-        let use_resume = task
-            .definition
-            .checkpoint
-            .as_ref()
-            .is_some_and(|checkpoint| {
-                !checkpoint.resume_command.is_empty()
-                    && work_directory.join(&checkpoint.path).exists()
+        ensure!(!control.stopping(), "workflow cancellation requested");
+        let attempt_directory = tempfile::Builder::new()
+            .prefix(&format!("attempt-{attempt}-"))
+            .tempdir_in(&task_directory)?
+            .keep();
+        let work = attempt_directory.join("work");
+        fs::create_dir(&work)?;
+        if let Some(gather) = &task.gather {
+            fs::create_dir_all(work.join(&gather.into))?;
+        }
+        stage_inputs(inputs, &work)?;
+        if attempt == 1
+            && task.definition.cache.enabled
+            && let Some(cache) = cache_directory
+            && restore_cache(task, &work, cache, &signature)?
+        {
+            let outputs = collect_outputs(task, &control.directory, &work)?;
+            let provenance = provenance(plan, task, &signature_inputs, &outputs, &signature);
+            return Ok(TaskResult {
+                id: id.to_owned(),
+                status: TaskStatus::Cached,
+                attempts,
+                signature,
+                outputs,
+                error: None,
+                provenance,
             });
-        let command = if use_resume {
-            &task
-                .definition
-                .checkpoint
-                .as_ref()
-                .expect("checkpoint")
-                .resume_command
+        }
+
+        let command = if let Some(policy) = &task.definition.checkpoint
+            && !policy.resume_command.is_empty()
+            && let Some(saved) = &checkpoint
+            && let Some(source) = verified_path(saved, &control.directory)
+        {
+            let staged = work.join(&policy.path);
+            copy_artifact(&source, &staged)?;
+            if hash_path(&staged)? == (saved.digest.clone(), saved.size) {
+                &policy.resume_command
+            } else {
+                bail!("checkpoint changed before staging");
+            }
         } else {
             &task.definition.command
         };
+        let started_at_ms = now_ms();
         let outcome = run_command(
             plan,
             task,
             command,
-            &work_directory,
-            &task_directory,
-            run_directory,
+            &work,
+            &attempt_directory,
+            control,
             attempt,
         );
-        let checkpoint = task.definition.checkpoint.as_ref().and_then(|policy| {
-            artifact_record(&work_directory.join(&policy.path), &policy.path).ok()
-        });
+        checkpoint = task
+            .definition
+            .checkpoint
+            .as_ref()
+            .and_then(|policy| output_record(&control.directory, &work, &policy.path).ok());
         let (exit_code, error, retryable) = match outcome {
-            Ok(0) => {
-                attempts.push(AttemptRecord {
-                    attempt,
-                    started_at_ms,
-                    finished_at_ms: now_ms(),
-                    exit_code: Some(0),
-                    error: None,
-                    checkpoint,
-                });
-                let outputs = collect_outputs(task, run_directory, &work_directory)?;
-                let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
-                if task.definition.cache.enabled
-                    && let Some(cache) = cache_directory
-                {
-                    publish_cache(
-                        task,
-                        &work_directory,
-                        cache,
-                        &signature,
-                        &outputs,
-                        &provenance,
-                    )?;
+            Ok(0) => match collect_outputs(task, &control.directory, &work) {
+                Ok(outputs) => {
+                    attempts.push(AttemptRecord {
+                        attempt,
+                        started_at_ms,
+                        finished_at_ms: now_ms(),
+                        exit_code: Some(0),
+                        error: None,
+                        checkpoint,
+                    });
+                    let provenance =
+                        provenance(plan, task, &signature_inputs, &outputs, &signature);
+                    if task.definition.cache.enabled
+                        && let Some(cache) = cache_directory
+                    {
+                        publish_cache(task, &work, cache, &signature, &outputs, &provenance)?;
+                    }
+                    return Ok(TaskResult {
+                        id: id.to_owned(),
+                        status: TaskStatus::Succeeded,
+                        attempts,
+                        signature,
+                        outputs,
+                        error: None,
+                        provenance,
+                    });
                 }
-                return Ok(TaskResult {
-                    id: id.to_owned(),
-                    status: TaskStatus::Succeeded,
-                    attempts,
-                    signature,
-                    outputs,
-                    error: None,
-                    provenance,
-                });
-            }
+                Err(error) => (Some(0), format!("{error:#}"), false),
+            },
             Ok(code) => {
                 let error = format!("command exited with status {code}");
                 let retryable = task.definition.retry.retry_exit_codes.is_empty()
@@ -398,17 +514,15 @@ fn run_task(
                 task.definition.retry.retry_worker_errors,
             ),
         };
-        final_error = Some(error.clone());
         attempts.push(AttemptRecord {
             attempt,
             started_at_ms,
             finished_at_ms: now_ms(),
             exit_code,
             error: Some(error),
-            checkpoint,
+            checkpoint: checkpoint.clone(),
         });
-        let cancel_path = run_directory.join(CANCEL_FILE);
-        if !retryable || attempt == task.definition.retry.max_attempts || cancel_path.exists() {
+        if !retryable || attempt == task.definition.retry.max_attempts || control.stopping() {
             break;
         }
         let shift = attempt.saturating_sub(1).min(31);
@@ -420,23 +534,23 @@ fn run_task(
             .min(task.definition.retry.max_backoff_ms);
         let backoff = std::time::Instant::now();
         let delay = Duration::from_millis(delay);
-        while backoff.elapsed() < delay && !cancel_path.exists() {
+        while backoff.elapsed() < delay && !control.stopping() {
             thread::sleep(
                 delay
                     .saturating_sub(backoff.elapsed())
                     .min(Duration::from_millis(50)),
             );
         }
-        if cancel_path.exists() {
+        if control.stopping() {
             break;
         }
     }
+    let error = attempts.last().and_then(|attempt| attempt.error.clone());
     let outputs = BTreeMap::new();
-    let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
-    let cancelled = run_directory.join(CANCEL_FILE).exists();
+    let provenance = provenance(plan, task, &signature_inputs, &outputs, &signature);
     Ok(TaskResult {
         id: id.to_owned(),
-        status: if cancelled {
+        status: if control.stopping() {
             TaskStatus::Cancelled
         } else {
             TaskStatus::Failed
@@ -444,7 +558,7 @@ fn run_task(
         attempts,
         signature,
         outputs,
-        error: final_error,
+        error,
         provenance,
     })
 }
@@ -455,7 +569,7 @@ fn run_command(
     command: &[String],
     work_directory: &Path,
     task_directory: &Path,
-    run_directory: &Path,
+    control: &RunControl,
     attempt: u32,
 ) -> Result<i32> {
     ensure!(!command.is_empty(), "task command is empty");
@@ -466,6 +580,11 @@ fn run_command(
     let stdout = fs::File::create(task_directory.join(format!("attempt-{attempt}.stdout")))?;
     let stderr = fs::File::create(task_directory.join(format!("attempt-{attempt}.stderr")))?;
     let mut process = Command::new(&expanded[0]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
     process
         .args(&expanded[1..])
         .current_dir(work_directory)
@@ -483,109 +602,164 @@ fn run_command(
     if let Some(seed) = task.definition.seed {
         process.env("MESH_RANDOM_SEED", seed.to_string());
     }
+    ensure!(!control.stopping(), "workflow cancellation requested");
     let mut child = process
         .spawn()
         .with_context(|| format!("starting {:?}", expanded[0]))?;
     loop {
-        if run_directory.join(CANCEL_FILE).exists() {
-            child.kill().context("stopping cancelled task")?;
-            let _ = child.wait();
+        if control.stopping() {
+            stop_child(&mut child)?;
             bail!("workflow cancellation requested");
         }
-        if let Some(status) = child.try_wait()? {
-            return Ok(status.code().unwrap_or(128));
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().unwrap_or(128)),
+            Ok(None) => {}
+            Err(error) => {
+                stop_child(&mut child)?;
+                return Err(error).context("waiting for workflow task");
+            }
         }
         thread::sleep(Duration::from_millis(50));
     }
 }
 
-fn stage_inputs(
+fn stop_child(child: &mut Child) -> Result<()> {
+    #[cfg(unix)]
+    {
+        // SAFETY: the unreaped child started a new group with its own PID as ID.
+        if unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) } != 0 {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    child.wait().context("reaping stopped workflow task")?;
+    Ok(())
+}
+
+struct StagedInput {
+    name: String,
+    destination: PathBuf,
+    source: PathBuf,
+    artifact: ArtifactRecord,
+}
+
+fn task_inputs(
     plan: &WorkflowPlan,
     task: &PlannedTask,
+    state: &WorkflowRunState,
     run_directory: &Path,
-    work_directory: &Path,
-    workflow_inputs: &BTreeMap<String, ArtifactRecord>,
-) -> Result<BTreeMap<String, String>> {
-    let mut hashes = BTreeMap::new();
+) -> Result<Vec<StagedInput>> {
+    let mut inputs = Vec::new();
+    let published = |task: &str, output: &str| -> Result<_> {
+        let record = state.tasks[task]
+            .outputs
+            .get(output)
+            .with_context(|| format!("dependency {task:?} did not publish output {output:?}"))?;
+        Ok((artifact_below(run_directory, &record.path)?, record.clone()))
+    };
     for (destination, binding) in &task.inputs {
-        let source = match binding {
-            InputBinding::Workflow { artifact } => {
-                let declared = &plan.workflow.inputs[artifact];
-                let path = plan.source_directory.join(&declared.path);
-                hashes.insert(
-                    destination.clone(),
-                    workflow_inputs[artifact].digest.clone(),
-                );
-                path
-            }
-            InputBinding::Task {
-                task: source_task,
-                output,
-            } => {
-                let source = &plan.tasks[source_task];
-                let output_path = &source.definition.outputs[output];
-                let path = run_directory
-                    .join("tasks")
-                    .join(safe_id(source_task))
-                    .join("work")
-                    .join(output_path);
-                let record = artifact_record(&path, output_path)?;
-                hashes.insert(destination.clone(), record.digest);
-                path
-            }
+        let (source, artifact) = match binding {
+            InputBinding::Workflow { artifact } => (
+                plan.source_directory
+                    .join(&plan.workflow.inputs[artifact].path),
+                state.input_artifacts[artifact].clone(),
+            ),
+            InputBinding::Task { task, output } => published(task, output)?,
         };
-        copy_artifact(&source, &work_directory.join(destination))?;
+        inputs.push(StagedInput {
+            name: destination.clone(),
+            destination: PathBuf::from(destination),
+            source,
+            artifact,
+        });
     }
     if let Some(gather) = &task.gather {
-        let destination = work_directory.join(&gather.into);
-        fs::create_dir_all(&destination)?;
         for source_task in &gather.tasks {
-            let source = &plan.tasks[source_task];
-            if !source.enabled {
+            if !plan.tasks[source_task].enabled {
                 continue;
             }
-            let output_path = &source.definition.outputs[&gather.output];
-            let path = run_directory
-                .join("tasks")
-                .join(safe_id(source_task))
-                .join("work")
-                .join(output_path);
+            let output_path = &plan.tasks[source_task].definition.outputs[&gather.output];
             let file_name = Path::new(output_path)
                 .file_name()
                 .context("gather output has no file name")?;
-            let target = destination.join(safe_id(source_task)).join(file_name);
-            copy_artifact(&path, &target)?;
-            hashes.insert(
-                format!("{}:{source_task}", gather.into),
-                artifact_record(&path, output_path)?.digest,
-            );
+            let (source, artifact) = published(source_task, &gather.output)?;
+            inputs.push(StagedInput {
+                name: format!("{}:{source_task}", gather.into),
+                destination: Path::new(&gather.into)
+                    .join(safe_id(source_task))
+                    .join(file_name),
+                source,
+                artifact,
+            });
         }
     }
-    Ok(hashes)
+    Ok(inputs)
+}
+
+fn stage_inputs(inputs: &[StagedInput], work: &Path) -> Result<()> {
+    for input in inputs {
+        copy_artifact(&input.source, &work.join(&input.destination))?;
+    }
+    for input in inputs {
+        let destination = work.join(&input.destination);
+        let (digest, size) = hash_path(&destination)?;
+        ensure!(
+            digest == input.artifact.digest && size == input.artifact.size,
+            "input {:?} changed before staging",
+            input.name
+        );
+    }
+    Ok(())
 }
 
 fn collect_outputs(
     task: &PlannedTask,
     run_directory: &Path,
-    work_directory: &Path,
+    work: &Path,
 ) -> Result<BTreeMap<String, ArtifactRecord>> {
-    let mut outputs = BTreeMap::new();
-    for (name, relative) in &task.definition.outputs {
-        let path = work_directory.join(relative);
+    task.definition
+        .outputs
+        .iter()
+        .map(|(name, relative)| {
+            let record = output_record(run_directory, work, relative).with_context(|| {
+                format!(
+                    "task {:?} did not publish output {name:?} at {relative:?}",
+                    task.id
+                )
+            })?;
+            Ok((name.clone(), record))
+        })
+        .collect()
+}
+
+fn output_record(run_directory: &Path, work: &Path, relative: &str) -> Result<ArtifactRecord> {
+    let path = artifact_below(work, relative)?;
+    let path_in_run = path
+        .strip_prefix(run_directory)?
+        .to_str()
+        .context("artifact path is not UTF-8")?;
+    artifact_record(&path, path_in_run)
+}
+
+fn artifact_below(root: &Path, relative: &str) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    for component in Path::new(relative).components() {
+        let std::path::Component::Normal(segment) = component else {
+            bail!("invalid artifact path {relative:?}");
+        };
+        path.push(segment);
+        let metadata = path
+            .symlink_metadata()
+            .with_context(|| format!("reading metadata for {}", path.display()))?;
         ensure!(
-            path.exists(),
-            "task {:?} did not create output {name:?} at {relative:?}",
-            task.id
+            !metadata.is_symlink(),
+            "symbolic links are not valid artifacts: {}",
+            path.display()
         );
-        let mut record = artifact_record(&path, relative)?;
-        record.path = path
-            .strip_prefix(run_directory)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        outputs.insert(name.clone(), record);
     }
-    Ok(outputs)
+    ensure!(path != root, "empty artifact path");
+    Ok(path)
 }
 
 fn hash_workflow_inputs(plan: &WorkflowPlan) -> Result<BTreeMap<String, ArtifactRecord>> {
@@ -755,19 +929,12 @@ fn publish_cache(
     if final_path.exists() {
         return Ok(());
     }
-    let temporary = cache_directory.join(format!(
-        ".{}.tmp-{}",
-        signature.trim_start_matches("sha256:"),
-        std::process::id()
-    ));
-    if temporary.exists() {
-        fs::remove_dir_all(&temporary)?;
-    }
-    fs::create_dir_all(temporary.join("outputs"))?;
+    let temporary = tempfile::tempdir_in(cache_directory)?;
+    fs::create_dir(temporary.path().join("outputs"))?;
     for (name, relative) in &task.definition.outputs {
         copy_artifact(
             &work_directory.join(relative),
-            &temporary.join("outputs").join(safe_id(name)),
+            &temporary.path().join("outputs").join(safe_id(name)),
         )?;
     }
     let manifest = CacheManifest {
@@ -775,28 +942,18 @@ fn publish_cache(
         outputs: outputs.clone(),
         provenance: provenance.clone(),
     };
-    write_json_atomic(&temporary.join("manifest.json"), &manifest)?;
-    match fs::rename(&temporary, &final_path) {
+    write_json_atomic(&temporary.path().join("manifest.json"), &manifest)?;
+    match fs::rename(temporary.path(), &final_path) {
         Ok(()) => Ok(()),
-        Err(_error) if final_path.exists() => {
-            fs::remove_dir_all(&temporary)?;
-            Ok(())
-        }
+        Err(_) if final_path.exists() => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
-fn outputs_valid(outputs: &BTreeMap<String, ArtifactRecord>, run_directory: &Path) -> Result<bool> {
-    if outputs.is_empty() {
-        return Ok(true);
-    }
-    for record in outputs.values() {
-        let path = run_directory.join(&record.path);
-        if !path.exists() || artifact_record(&path, &record.path)?.digest != record.digest {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+fn verified_path(record: &ArtifactRecord, run_directory: &Path) -> Option<PathBuf> {
+    let path = artifact_below(run_directory, &record.path).ok()?;
+    let (digest, size) = hash_path(&path).ok()?;
+    (digest == record.digest && size == record.size).then_some(path)
 }
 
 fn artifact_record(path: &Path, display_path: &str) -> Result<ArtifactRecord> {
@@ -973,19 +1130,6 @@ pub fn safe_id(value: &str) -> String {
         .collect()
 }
 
-fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("tmp");
-    let mut file = fs::File::create(&temporary)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    fs::rename(temporary, path)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1059,6 +1203,28 @@ mod tests {
             hash_path(directory.path()).unwrap(),
             hash_path(directory.path()).unwrap()
         );
+    }
+
+    #[test]
+    fn staging_rejects_bytes_that_differ_from_the_committed_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let work = directory.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::write(&source, "original").unwrap();
+        let artifact = artifact_record(&source, "source").unwrap();
+        fs::write(&source, "modified").unwrap();
+        let error = stage_inputs(
+            &[StagedInput {
+                name: "data".into(),
+                destination: "data".into(),
+                source,
+                artifact,
+            }],
+            &work,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("changed before staging"));
     }
 
     #[test]
@@ -1148,7 +1314,8 @@ mod tests {
         assert!(
             directory
                 .path()
-                .join("second/tasks/cached/work/result.txt")
+                .join("second")
+                .join(&second.tasks["cached"].outputs["result"].path)
                 .exists()
         );
     }

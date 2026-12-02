@@ -14,7 +14,7 @@
 | `mesh-backend` | Versioned native, container, portable Wasmtime, and feature-gated accelerator execution backends plus reference numerical workloads. |
 | `mesh-protocol` | Versioned `mesh.v1` Protobuf definitions and generated Tonic services. |
 | `mesh-scheduler` | Deterministic heterogeneous scheduling policies, online performance prediction, energy/thermal policy and sustained adaptation, controlled exploration, lazy job arrays, and simulation/evaluation. |
-| `mesh-workflow` | Versioned DAG specifications, expansion, durable native execution, provenance, recovery, and opt-in caching. |
+| `mesh-workflow` | Versioned DAG specifications, expansion, single-driver native execution, isolated attempt workspaces, committed artifact records, provenance, recovery, and opt-in caching. |
 | `mesh-hardware` | Probe platform, CPU, memory, accelerators, executables, network, power, and thermal state. Collect versioned unprivileged runtime telemetry. Run local calibration. |
 | `mesh-worker` | Expose local discovery as a versioned JSON record through `mesh-worker inspect`. |
 
@@ -47,6 +47,7 @@ The [runtime monitoring guide](docs/design/runtime-monitoring.md) documents auth
 
 - Identify immutable inputs and outputs by content digest. Verify them at transfer boundaries and publish output references with the accepted attempt. Use bounded local caches with benefit measured against transfer and recompute cost.
 - The artifact, cache, portable Wasm backend, Metal reference backend, and local durable workflow portions are implemented; distributed backend-bundle transport and controller workflow orchestration remain planned.
+- The [local workflow engine](docs/design/workflows.md) records accepted output paths and hashes in run state. Retries and resubmission get fresh attempt directories, and consumers stage verified copies of the outputs referenced in state.
 - Workflow definitions should capture dependency edges, input digests, backend constraints, seed and parameters where applicable, and environment provenance. Track the selected backend and toolchain for each attempt. Numerical agreement across backends requires explicit tolerances and validation.
 - Remote controllers require mutual TLS, managed expiring/rotatable role credentials and enrolled worker identities. Controller and HTTPS worker execution grants bound native dispatch. The pool remains one trusted data domain; hostile-user ownership and distributed sandbox dispatch are not implemented. See the [security contract](docs/design/security.md) and [operations procedures](docs/operations.md).
 - Python/PyO3 and Julia/C/C++ interfaces share the Rust client and request engine. The [language contract](docs/design/language-interfaces.md) defines explicit deployment, ABI ownership, async cancellation and client-driven workflow recovery. Controller-owned workflow orchestration remains planned.

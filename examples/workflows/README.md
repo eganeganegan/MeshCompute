@@ -12,7 +12,7 @@ cargo run --locked -p mesh-workflow -- submit \
   --run-dir /tmp/mesh-docking --cache-dir /tmp/mesh-workflow-cache --max-parallel 4
 ```
 
-Run the same submission command again. The attempt counts in `workflow-state.json` stay unchanged because the engine verifies and reuses the completed outputs. To demonstrate partial recovery, remove one recorded output from `/tmp/mesh-docking/tasks`, then submit again. Only that task and downstream tasks whose inputs are no longer valid are eligible for recomputation; unaffected valid tasks remain complete.
+Run the same submission command again. The attempt counts in `workflow-state.json` stay unchanged because the engine verifies and reuses the completed outputs. To demonstrate partial recovery, use `mesh-workflow inspect /tmp/mesh-docking` to locate one recorded output, remove that file, and submit again. The affected subgraph becomes eligible for recomputation. Find the current outputs through the recorded paths after resubmission.
 
 The examples are computational demonstrations, not validated scientific models:
 

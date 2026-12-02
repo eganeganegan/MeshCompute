@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -157,17 +157,24 @@ impl WorkflowRunState {
         self.updated_at_ms = now_ms();
         fs::create_dir_all(run_directory)
             .with_context(|| format!("creating {}", run_directory.display()))?;
-        let final_path = run_directory.join(STATE_FILE);
-        let temporary = run_directory.join(format!(".{STATE_FILE}.tmp"));
-        let mut file = fs::File::create(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, &final_path)
-            .with_context(|| format!("publishing {}", final_path.display()))?;
-        Ok(())
+        write_json_atomic(&run_directory.join(STATE_FILE), self)
     }
+}
+
+pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("JSON file must have a parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .with_context(|| format!("publishing {}", path.display()))?;
+    Ok(())
 }
 
 pub fn now_ms() -> u64 {
