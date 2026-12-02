@@ -96,7 +96,7 @@ revision: `8b46c1ad6c00f8bf237b4b12a64652364eb3b2e8`.
 - Linux ARM64 and real Linux container containment are not verified in this session. Neither Docker nor Podman is installed on the authoritative Mint host. macOS native execution is not a substitute for container containment evidence.
 - No production signing key or Apple notarization identity is provisioned. Release packaging/signature validation can be tested with an ephemeral key without publishing a release.
 
-## Final platform record
+## Initial platform record
 
 Runtime revision: `efc13f80640a68f14036d690c69e10e3e9336308`.
 
@@ -149,18 +149,18 @@ cargo 1.100.1 (3acc79c0c 2026-11-05)
 | Separate worker inspection / Ruff checks | Passed. |
 | Physical runtime LAN mTLS check | Pending: Mint subsequently stopped responding to SSH. |
 
-Linux verification is **not complete**. After the interrupted session, SSH to
+Initial Linux verification was incomplete. After the interrupted session, SSH to
 `anthony@mint-lan` (192.168.1.38) timed out and then returned `Host is down`.
-Bring that host online, inspect the failure, make any source fix on macOS, rerun
-local checks, commit/push a new revision, then fast-forward Mint and rerun the
-required commands. Never interpret the passing language harness as a replacement
-for the failing workspace check. No Linux source changes were made.
+The CI race-fix record below supersedes that interrupted result. Passing language
+checks were not treated as a replacement for the failed workspace check; the
+failure was subsequently diagnosed and fixed on macOS before the new revision was
+pushed and verified on Mint. No Linux source changes were made.
 
 The repeatable physical runtime test is:
 
 ```sh
 python3 tools/security_lan.py --remote anthony@mint-lan \
-  --remote-repo /home/anthony/MeshCompute --hostname mint-lan \
+  --remote-repo /home/anthony/MeshCompute --hostname 192.168.1.38 \
   --output /tmp/mesh-security-lan.json
 ```
 
@@ -171,3 +171,39 @@ platform-targeted commands, rejects missing certificates/invalid tokens and clea
 up its test processes and secrets. It has passed local static/help checks; its
 physical run remains unverified until Mint returns. Neither real Linux container
 containment nor delegated cgroup enforcement was exercised in this session.
+
+
+## CI race fixes
+
+On December 2, the failed macOS push jobs were traced to stale ownership locks:
+[run 46772749432](https://github.com/eganeganegan/MeshCompute/actions/runs/46772749432)
+failed reopening the controller database, and
+[run 46801335481](https://github.com/eganeganegan/MeshCompute/actions/runs/46801335481)
+failed acquiring backup ownership after stopping the store. Both reported
+`Resource temporarily unavailable`. `flock` belongs to the shared open-file
+description; fork/dup can retain it after the parent's descriptor closes. The
+shared ownership guard now explicitly unlocks on drop. A deterministic regression
+keeps a duplicated descriptor alive, verifies immediate reacquisition after owner
+drop, and verifies closing the old duplicate does not release a successor's lock.
+
+The Mint failure log also identified `Address already in use` during numerical
+group admission: test fixtures closed probe sockets before the runtime rebound
+them. `BoundListeners` and `join_with_listeners` retain socket ownership throughout
+admission and validate addresses against the immutable manifest. Numerical test
+fixtures use that entry point; token/TLS/session/deadline checks remain shared with
+normal join. Tests still run concurrently, with their existing deadlines and assertions.
+
+Runtime fix revision: `e031a74040cf5f092e34b7581e56ea6751e51e58`. The full locked
+workspace fmt/Clippy/test/build commands and Mesh optional-interface Clippy/tests
+passed on both macOS and authoritative Mint at that exact revision. macOS reported
+163 workspace tests and 60 optional-interface tests; Mint reported 164 workspace
+tests, including Linux-specific coverage. The macOS runtime unit suite also passed
+30 repetitions, concurrently with ten complete distributed-numerical suite runs;
+these are stress checks, not performance benchmarks. Rust 1.89 workspace check and
+all eight Metal-enabled numerical integration tests passed on macOS. No CI matrix,
+retry policy, test assertion, deadline, hook or warning check was weakened.
+
+The host has returned online. These results supersede the earlier interrupted Mint
+run above. Physical LAN validation and the new GitHub Actions runs are being completed.
+The LAN driver accepts a resolvable DNS name or IPv4 address, not an SSH-only alias;
+it issues the matching DNS/IP certificate SAN and reports subprocess diagnostics.

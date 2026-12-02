@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -42,24 +43,31 @@ with (root/'process.log').open('w') as log:
 
 
 def command(argv, **kwargs):
-    return (
-        subprocess.check_output(
-            [str(x) for x in argv],
-            cwd=ROOT,
-            stderr=subprocess.PIPE,
-            timeout=60,
-            **kwargs,
+    try:
+        return (
+            subprocess.check_output(
+                [str(x) for x in argv],
+                cwd=ROOT,
+                stderr=subprocess.PIPE,
+                timeout=60,
+                **kwargs,
+            )
+            .decode()
+            .strip()
         )
-        .decode()
-        .strip()
-    )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(error.stderr.decode(errors="replace")) from error
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--remote", required=True)
     parser.add_argument("--remote-repo", required=True)
-    parser.add_argument("--hostname", required=True)
+    parser.add_argument(
+        "--hostname",
+        required=True,
+        help="Resolvable controller DNS name or IPv4 address; SSH aliases are not DNS",
+    )
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", args.hostname):
@@ -139,7 +147,12 @@ def main():
                 + "\n"
             )
             if name == "server":
-                ext += "subjectAltName=DNS:localhost,DNS:" + args.hostname + "\n"
+                try:
+                    ipaddress.IPv4Address(args.hostname)
+                    host_san = "IP:" + args.hostname
+                except ipaddress.AddressValueError:
+                    host_san = "DNS:" + args.hostname
+                ext += "subjectAltName=DNS:localhost," + host_san + "\n"
             write("ext.cnf", ext)
             openssl(
                 [
