@@ -52,3 +52,22 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
         .map_err(|e| anyhow::anyhow!("obtaining secure random bytes: {e}"))?;
     Ok(bytes)
 }
+
+/// Client certificates apply to CLI, workers, and language clients alike.
+pub async fn tls_identity() -> Result<Option<tonic::transport::Identity>> {
+    let cert = std::env::var_os("MESH_TLS_CERT");
+    let key = std::env::var_os("MESH_TLS_KEY");
+    match (cert, key) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => {
+            tokio::task::spawn_blocking(move || {
+                Ok(Some(tonic::transport::Identity::from_pem(
+                    std::fs::read(cert).context("reading client certificate")?,
+                    std::fs::read(key).context("reading client key")?,
+                )))
+            })
+            .await?
+        }
+        _ => anyhow::bail!("set both MESH_TLS_CERT and MESH_TLS_KEY"),
+    }
+}

@@ -103,8 +103,10 @@ fn point_to_point_and_numerical_arrays_use_real_shared_groups() {
         assert_eq!(r.metadata["shape"], json!([4, 3]));
         assert!(
             r.data
-                .chunks_exact(8)
-                .all(|v| f64::from_le_bytes(v.try_into().unwrap()) == 2.0)
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .all(|v| f64::from_le_bytes(*v) == 2.0)
         );
     }
     let sum = both(

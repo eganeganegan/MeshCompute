@@ -1,0 +1,36 @@
+{
+  "revision": "14fac7769ee42b8aff17363939e351d5e106449c",
+  "local_uname": "Darwin Mac.lan 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:02:57 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T8132 arm64",
+  "remote_uname": "Linux bioluvr 7.0.0-43-generic #43~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Sat Oct 31 06:52:47 UTC 2 x86_64 x86_64 x86_64 GNU/Linux",
+  "command": [
+    "tools/security_lan.py",
+    "--remote",
+    "anthony@mint-lan",
+    "--remote-repo",
+    "/home/anthony/MeshCompute",
+    "--hostname",
+    "192.168.1.38",
+    "--output",
+    "/tmp/mesh-ci-runtime-lan.json"
+  ],
+  "transport": "native runtime gRPC with mutual TLS over LAN",
+  "jobs": [
+    {
+      "id": 1,
+      "os": "macos",
+      "state": "succeeded"
+    },
+    {
+      "id": 2,
+      "os": "linux",
+      "state": "succeeded"
+    }
+  ],
+  "checks": [
+    "remote managed mTLS listener",
+    "enrollment of macOS and Linux workers",
+    "platform-targeted native execution",
+    "invalid token rejection",
+    "missing client certificate rejection"
+  ]
+}

@@ -30,7 +30,9 @@ pub fn nbody(
 ) -> Result<Vec<f64>> {
     ensure!(positions.len() == masses.len() * 3, "N-body shape mismatch");
     let sources: Vec<_> = positions
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .zip(masses)
         .flat_map(|(x, m)| [x[0], x[1], x[2], *m])
         .collect();

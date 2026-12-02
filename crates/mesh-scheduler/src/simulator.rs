@@ -208,23 +208,22 @@ pub fn simulate(
             .chain(recover_until.values().copied())
             .filter(|time| *time > now)
             .min();
-        if ready.is_empty() || active.iter().all(|task| task.finish_ms > now) {
-            if let Some(next) = [next_arrival, next_finish, next_topology]
+        if (ready.is_empty() || active.iter().all(|task| task.finish_ms > now))
+            && let Some(next) = [next_arrival, next_finish, next_topology]
                 .into_iter()
                 .flatten()
                 .filter(|time| *time > now)
                 .min()
-            {
-                sample_capacity(
-                    workload,
-                    last_capacity_sample,
-                    next,
-                    &recover_until,
-                    &mut capacity_cpu_ms,
-                );
-                last_capacity_sample = next;
-                now = next;
-            }
+        {
+            sample_capacity(
+                workload,
+                last_capacity_sample,
+                next,
+                &recover_until,
+                &mut capacity_cpu_ms,
+            );
+            last_capacity_sample = next;
+            now = next;
         }
 
         let mut finished = Vec::new();

@@ -481,10 +481,10 @@ async fn upload_stream(
     let producing = tokio::task::spawn_blocking(move || producer(sender));
     let request = authenticated(token, ReceiverStream::new(receiver));
     let uploaded = client.upload(request).await;
-    if let Err(error) = producing.await? {
-        if error.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(error.into());
-        }
+    if let Err(error) = producing.await?
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(error.into());
     }
     let actual = from_wire_descriptor(&uploaded?.into_inner())?;
     ensure!(

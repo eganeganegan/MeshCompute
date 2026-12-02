@@ -54,6 +54,64 @@ async fn join(group: Group, rank: usize) -> WorkerGroup {
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn prebound_listeners_remain_reserved_and_must_match_admitted_endpoints() {
+    let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let group = Group {
+        version: WIRE_VERSION,
+        id: "reserved-listeners".into(),
+        epoch: "one".into(),
+        control_address: control.local_addr().unwrap(),
+        members: vec![Member {
+            worker_id: "worker".into(),
+            session: "session".into(),
+            data_address: data.local_addr().unwrap(),
+            domain: "local".into(),
+            architecture: std::env::consts::ARCH.into(),
+        }],
+    };
+    assert!(TcpListener::bind(group.members[0].data_address).is_err());
+    assert!(TcpListener::bind(group.control_address).is_err());
+    let wrong = BoundListeners {
+        data: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        control: None,
+    };
+    let rejected = WorkerGroup::join_with_listeners(
+        group.clone(),
+        "worker",
+        "session",
+        TOKEN,
+        None,
+        &options(),
+        wrong,
+    )
+    .await;
+    assert!(
+        rejected
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("data listener does not match")
+    );
+    let admitted = WorkerGroup::join_with_listeners(
+        group.clone(),
+        "worker",
+        "session",
+        TOKEN,
+        None,
+        &options(),
+        BoundListeners {
+            data,
+            control: Some(control),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(admitted.manifest(), &group);
+    admitted.close(&options()).await.unwrap();
+}
 fn values(t: &Tensor) -> Vec<f64> {
     t.as_f64().unwrap()
 }

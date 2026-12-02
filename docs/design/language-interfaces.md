@@ -8,7 +8,7 @@ clients do not duplicate scheduler policies.
 ## Installation and explicit deployment
 
 See [installation and examples](../../bindings/README.md). Default Cargo builds
-need no Python or accelerator SDK. Python's optional extension uses PyO3 0.24.2
+need no Python or accelerator SDK. Python's optional extension uses PyO3 0.29.0
 and CPython abi3, minimum Python 3.10. The Julia package requires Julia 1.10 or
 later and JSON3. Native libraries target 64-bit macOS/Linux ARM64 or x86-64;
 Windows and 32-bit ABIs are unsupported.

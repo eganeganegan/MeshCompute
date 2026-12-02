@@ -1693,3 +1693,43 @@ for shutdown in ('quit', 'term'):
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn worker_execution_policy_rejects_commands_and_limits_assignment_duration() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut cluster = Cluster::new();
+    let policy = cluster.dir.join("execution.json");
+    fs::write(
+        &policy,
+        r#"{"native_commands":["/bin/sh"],"max_task_seconds":1}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+    cluster.worker_with_options(
+        "restricted",
+        &[
+            "--no-benchmark",
+            "--execution-policy",
+            policy.to_str().unwrap(),
+        ],
+    );
+    cluster.wait_for_nodes(1);
+    let denied = cluster.submit(&["/bin/true"]);
+    let job = cluster.wait_for_job(denied, "failed");
+    assert!(
+        job["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("execution policy denied")
+    );
+    let started = Instant::now();
+    let bounded = cluster.submit(&["/bin/sh", "-c", "sleep 30"]);
+    cluster.wait_for_job(bounded, "failed");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    let cwd = cluster.submit(&["/bin/sh", "-c", "pwd"]);
+    cluster.wait_for_job(cwd, "succeeded");
+    let logs = cluster.logs(cwd);
+    let path = String::from_utf8(logs.stdout).unwrap();
+    assert!(path.contains("/work/job-"));
+    assert_ne!(path.trim(), cluster.dir.to_str().unwrap());
+}

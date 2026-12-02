@@ -225,7 +225,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         return print_json(&tokio::task::spawn_blocking(move || workflow(&run, &def)).await??);
     }
     let client = Client {
-        channel: channel(&address, ca.as_deref())?,
+        channel: channel(&address, ca.as_deref()).await?,
         token: Token::from_env("MESH_OPERATOR_TOKEN")?,
     };
     if matches!(command.as_str(), "web" | "tui") {
@@ -450,13 +450,12 @@ pub fn metrics(v: &Value) -> String {
         let _ = writeln!(out, "# TYPE {name} gauge");
         if let Some(workers) = v["workers"].as_array() {
             for w in workers {
-                if w["telemetry_stale"] == false && w["online"] == true {
-                    if let (Some(id), Some(value)) =
+                if w["telemetry_stale"] == false
+                    && w["online"] == true
+                    && let (Some(id), Some(value)) =
                         (w["id"].as_str(), w["telemetry"][key]["value"].as_f64())
-                    {
-                        let _ =
-                            writeln!(out, "{name}{{worker_id=\"{}\"}} {value}", escape_label(id));
-                    }
+                {
+                    let _ = writeln!(out, "{name}{{worker_id=\"{}\"}} {value}", escape_label(id));
                 }
             }
         }

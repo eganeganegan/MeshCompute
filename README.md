@@ -6,7 +6,7 @@ MeshCompute runs native batch commands on registered macOS and Linux workers. Th
 
 ## Run a local cluster
 
-Install Rust 1.85 or newer and a C toolchain for the bundled SQLite dependency. The Protobuf build uses a bundled compiler.
+Install Rust 1.89 or newer and a C toolchain for the bundled SQLite dependency. The Protobuf build uses a bundled compiler.
 
 ```sh
 cargo build --locked --workspace
@@ -24,16 +24,16 @@ target/debug/mesh jobs
 
 Wait for both workers to appear online in `mesh nodes`. Use the ID printed by `mesh submit` with `mesh inspect JOB_ID`, `mesh logs JOB_ID`, or `mesh cancel JOB_ID`. Stop the background services when finished.
 
-Commands run under the worker's OS account. Use dedicated workers within a trusted cluster. For other machines, configure TLS and use the CA certificate on each client. See the [runtime guide](docs/design/native-runtime.md) for setup, job states, and restart behavior.
+Commands run under the worker's OS account. Use dedicated workers within a trusted cluster. Remote controllers require mutual TLS, individual managed credentials and enrolled workers; HTTPS workers require a local execution policy. Read the [threat model](docs/design/security.md) and [operations procedures](docs/operations.md). See the [runtime guide](docs/design/native-runtime.md) for setup, job states, and restart behavior.
 
 For local discovery, run `cargo run --locked --quiet -p mesh-worker -- inspect`. See the [field and exit status contract](docs/design/worker-inspection.md).
 
 ## Resource requests
 
 ```sh
-mesh submit --cpus 4 --mem 8G -- ./simulate
-mesh submit --gpu 1 --backend metal -- ./metal-solver
-mesh submit --arch arm64 -- ./simulate
+mesh submit --cpus 4 --mem 8G -- /opt/mesh/bin/simulate
+mesh submit --gpu 1 --backend metal -- /opt/mesh/bin/metal-solver
+mesh submit --arch arm64 -- /opt/mesh/bin/simulate
 mesh submit --requires gromacs -- gmx --version
 ```
 
@@ -55,7 +55,7 @@ Uploads and downloads are chunked, resumable, integrity-checked, and atomically 
 ## Fault tolerance and worker maintenance
 
 ```sh
-mesh submit --attempts 3 --retry-exit-codes 75 -- ./simulation
+mesh submit --attempts 3 --retry-exit-codes 75 -- /opt/mesh/bin/simulation
 mesh worker drain WORKER_ID
 mesh worker restore WORKER_ID
 ```

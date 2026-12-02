@@ -80,8 +80,10 @@ impl Precision {
         } else {
             tensor
                 .bytes()
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b) as f64)
                 .collect()
         };
         ensure!(

@@ -1,0 +1,25 @@
+[package]
+name = "mesh-security-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mesh-artifact = { path = "../crates/mesh-artifact" }
+mesh-backend = { path = "../crates/mesh-backend", default-features = false }
+mesh-protocol = { path = "../crates/mesh-protocol" }
+prost = "0.13"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "runtime_inputs"
+path = "fuzz_targets/runtime_inputs.rs"
+test = false
+doc = false
+bench = false

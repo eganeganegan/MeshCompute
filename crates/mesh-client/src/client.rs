@@ -211,6 +211,7 @@ impl Client {
             uri.query().is_none() && (uri.path() == "/" || uri.path().is_empty()),
             "endpoint cannot have a path or query"
         );
+        let identity = crate::transport::tls_identity().await?;
         match uri.scheme_str() {
             Some("http") => {
                 ensure!(
@@ -219,14 +220,19 @@ impl Client {
                         .is_ok_and(|v| v.is_loopback()),
                     "plaintext requires a loopback IP"
                 );
-                ensure!(config.ca.is_none(), "CA requires HTTPS");
+                ensure!(
+                    config.ca.is_none() && identity.is_none(),
+                    "CA and client identity require HTTPS"
+                );
             }
             Some("https") => {
                 let path = config.ca.context("HTTPS requires a CA PEM file")?;
                 let pem = tokio::task::spawn_blocking(move || std::fs::read(path)).await??;
-                endpoint = endpoint.tls_config(
-                    ClientTlsConfig::new().ca_certificate(Certificate::from_pem(pem)),
-                )?;
+                let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(pem));
+                if let Some(identity) = identity {
+                    tls = tls.identity(identity);
+                }
+                endpoint = endpoint.tls_config(tls)?;
             }
             _ => anyhow::bail!("endpoint must use http or https"),
         }

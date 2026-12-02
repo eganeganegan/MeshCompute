@@ -75,3 +75,7 @@ The command emits JSON with workload, implementation, duration, and problem size
 6. Add success, malformed-artifact, unavailable-device, resource-limit, cancellation, and numerical-correctness tests. Verify on matching hardware and name all verification gaps.
 7. Add performance calibration keyed by implementation and device only from reproducible measurements.
 8. Update this guide, the changelog, and an ADR when the compatibility or ownership contract changes.
+
+## Security review
+
+See the [execution isolation contracts](security.md#execution-isolation-contracts) for trusted native operation, hardened Linux container defaults, patched no-import Wasm, and the remaining distributed dispatch and multi-tenant limitations.

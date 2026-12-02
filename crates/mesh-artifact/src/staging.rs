@@ -34,6 +34,7 @@ pub struct OutputSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectoryManifest {
     pub version: u32,
     pub entries: Vec<DirectoryEntry>,
@@ -42,6 +43,7 @@ pub struct DirectoryManifest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectoryEntry {
     pub path: PathBuf,
     pub digest: Digest,
@@ -59,7 +61,18 @@ impl DirectoryManifest {
                 "directory manifest digest mismatch",
             ));
         }
-        let manifest: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        Self::parse(&bytes)
+    }
+
+    /// Parse the same bounded, validated format used at the staging boundary.
+    pub fn parse(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory manifest exceeds 16 MiB",
+            ));
+        }
+        let manifest: Self = serde_json::from_slice(bytes).map_err(io::Error::other)?;
         if manifest.version != 1
             || manifest
                 .entries

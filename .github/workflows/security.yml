@@ -1,0 +1,28 @@
+name: Runtime security
+"on":
+  push:
+  pull_request:
+  schedule:
+    - cron: '37 8 * * 1'
+permissions:
+  contents: read
+jobs:
+  dependency-audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.0 --profile minimal
+      - run: cargo +1.98.0 install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit --deny unsound
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-12-01 --profile minimal
+      - run: cargo +nightly-2026-12-01 install cargo-fuzz --version 0.13.2 --locked
+      - run: mkdir -p fuzz/corpus/runtime_inputs && cp fuzz/seeds/* fuzz/corpus/runtime_inputs/
+      - run: cargo +nightly-2026-12-01 fuzz run runtime_inputs -- -max_total_time=60 -rss_limit_mb=1024 -max_len=65536 -seed=7731

@@ -301,22 +301,21 @@ fn run_task(
     let input_hashes = stage_inputs(plan, task, run_directory, &work_directory, workflow_inputs)?;
     let signature = execution_signature(plan, task, &input_hashes)?;
 
-    if task.definition.cache.enabled {
-        if let Some(cache) = cache_directory {
-            if restore_cache(task, &work_directory, cache, &signature)? {
-                let outputs = collect_outputs(task, run_directory, &work_directory)?;
-                let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
-                return Ok(TaskResult {
-                    id: id.to_owned(),
-                    status: TaskStatus::Cached,
-                    attempts: Vec::new(),
-                    signature,
-                    outputs,
-                    error: None,
-                    provenance,
-                });
-            }
-        }
+    if task.definition.cache.enabled
+        && let Some(cache) = cache_directory
+        && restore_cache(task, &work_directory, cache, &signature)?
+    {
+        let outputs = collect_outputs(task, run_directory, &work_directory)?;
+        let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
+        return Ok(TaskResult {
+            id: id.to_owned(),
+            status: TaskStatus::Cached,
+            attempts: Vec::new(),
+            signature,
+            outputs,
+            error: None,
+            provenance,
+        });
     }
 
     let mut attempts = Vec::new();
@@ -365,17 +364,17 @@ fn run_task(
                 });
                 let outputs = collect_outputs(task, run_directory, &work_directory)?;
                 let provenance = provenance(plan, task, &input_hashes, &outputs, &signature);
-                if task.definition.cache.enabled {
-                    if let Some(cache) = cache_directory {
-                        publish_cache(
-                            task,
-                            &work_directory,
-                            cache,
-                            &signature,
-                            &outputs,
-                            &provenance,
-                        )?;
-                    }
+                if task.definition.cache.enabled
+                    && let Some(cache) = cache_directory
+                {
+                    publish_cache(
+                        task,
+                        &work_directory,
+                        cache,
+                        &signature,
+                        &outputs,
+                        &provenance,
+                    )?;
                 }
                 return Ok(TaskResult {
                     id: id.to_owned(),
@@ -1177,10 +1176,10 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "workflow did not start"
             );
-            if let Ok(state) = WorkflowRunState::load(&run_directory) {
-                if state.tasks["slow"].status == TaskStatus::Running {
-                    break;
-                }
+            if let Ok(state) = WorkflowRunState::load(&run_directory)
+                && state.tasks["slow"].status == TaskStatus::Running
+            {
+                break;
             }
             thread::sleep(Duration::from_millis(10));
         }

@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
-    time::Duration,
-};
+use std::{fs, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
 
 use mesh_protocol::v1::{
     ArtifactCacheInventory, ArtifactDescriptor, ArtifactResults, AssignedTask, Attempt,
@@ -52,7 +47,7 @@ pub struct LeaseState {
 
 pub struct Store {
     conn: Connection,
-    _lock: fs::File,
+    _lock: crate::file_lock::FileLock,
     energy: Option<mesh_scheduler::EnergyScheduler>,
 }
 
@@ -64,22 +59,7 @@ impl Store {
 
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .with_context(|| format!("opening controller lock for {}", path.display()))?;
-        // SAFETY: lock owns a valid file descriptor and outlives the SQLite connection.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            bail!(
-                "locking {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            );
-        }
+        let lock = crate::file_lock::FileLock::acquire(Path::new(&lock_path))?;
 
         fs::OpenOptions::new()
             .write(true)
@@ -326,6 +306,17 @@ impl Store {
                     }
                     return read_job(tx, id);
                 }
+            }
+            let outstanding: u64 = tx.query_row(
+                "SELECT count(*) FROM jobs WHERE state IN (1,2,3)",
+                [],
+                |r| r.get(0),
+            )?;
+            if outstanding >= 10_000 {
+                return Err(Error::Rpc(
+                    Code::ResourceExhausted,
+                    "outstanding job quota exhausted",
+                ));
             }
             tx.execute(
                 "INSERT INTO jobs(request_id, task, os, arch, max_attempts, state, submitted_at)
@@ -1187,6 +1178,27 @@ fn energy_task_class(task: &Task) -> String {
 mod tests {
     use super::*;
     use mesh_protocol::v1::{Platform, ResultSummary};
+
+    #[test]
+    fn queue_quota_is_transactional_and_does_not_break_idempotent_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&directory.path().join("queue.db")).unwrap();
+        let task = Task {
+            argv: vec!["/bin/true".into()],
+            max_attempts: 1,
+            ..Default::default()
+        };
+        let first = store.submit(1, task.clone(), Some(vec![1; 16])).unwrap();
+        store.conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<9999) INSERT INTO jobs(task,max_attempts,state,submitted_at) SELECT ?1,1,1,1 FROM n", [task.encode_to_vec()]).unwrap();
+        assert!(matches!(
+            store.submit(2, task.clone(), Some(vec![2; 16])),
+            Err(Error::Rpc(Code::ResourceExhausted, _))
+        ));
+        assert_eq!(
+            store.submit(2, task, Some(vec![1; 16])).unwrap().id,
+            first.id
+        );
+    }
 
     #[test]
     fn lease_expiry_and_session_changes_fence_stale_reports() {

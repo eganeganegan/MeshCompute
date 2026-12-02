@@ -4,9 +4,18 @@
 
 ### Fixed
 
+- Explicitly release controller and maintenance ownership locks before closing their descriptors, so concurrent child creation cannot retain a stopped runtime's lock.
+- Keep numerical test sockets reserved through collective admission instead of releasing and rebinding ephemeral ports, preventing intermittent address-in-use failures.
+
+- Update vulnerable SQLite, Wasmtime, TLS, PyO3 and terminal dependency versions; minimum Rust is now 1.89. Fix native backend supervision when a child does not read stdin.
+
 - Graceful collective close keeps rank zero alive until its coordinator sends every peer close reply, preventing disconnect failures in short-lived language clients.
 
 ### Added
+
+- Require mutual TLS and managed per-principal credentials for remote controllers, with enrolled worker identities, expiry, live revocation/rotation, role permissions and explicit controller/worker command grants. HTTPS workers require a persistent identity and private execution policy.
+- Bound global connections, RPC rates, artifact transfers, authoritative storage and outstanding tasks. Give every distributed task a private working directory and a worker-local duration cap. Harden local Linux container flags and cleanup; retain explicit trusted-native and single-pool data boundaries.
+- Offline lock-protected SQLite/artifact backup and verified restore, security threat model and deployment/upgrade procedures, dependency-audit and parser-fuzz CI, and deterministic release packaging with optional external SSH signatures.
 
 - Shared authenticated Rust client, optional PyO3 Python 1.0 package, Julia 1.0 package, versioned asynchronous C ABI and C++17 RAII wrappers for tasks, artifacts, workflows, communication and distributed arrays.
 - Explicit hash-verified Python/Julia deployments, ordered maps/job arrays, resumable client-driven DAGs, cross-language failure/ownership tests and binding overhead benchmarks.

@@ -28,8 +28,8 @@ impl Control {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    fn stop_process(&self) {
-        let pid = self.process_group.load(Ordering::Acquire);
+    pub(crate) fn stop_process(&self) {
+        let pid = self.process_group.swap(0, Ordering::AcqRel);
         let Ok(pid @ 1..) = i32::try_from(pid) else {
             return;
         };

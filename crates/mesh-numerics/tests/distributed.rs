@@ -1,11 +1,35 @@
-use mesh_collective::{Group, Member, Options, Reduction, WorkerGroup};
+use mesh_collective::{BoundListeners, Group, Member, Options, Reduction, WorkerGroup};
 use mesh_numerics::*;
-use std::{net::TcpListener, sync::Arc, time::Duration};
-fn group(n: usize) -> Group {
-    let ports: Vec<_> = (0..=n)
+use std::{
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+struct TestGroup {
+    manifest: Group,
+    listeners: Mutex<Vec<Option<BoundListeners>>>,
+}
+impl TestGroup {
+    async fn join(&self, rank: usize, token: &str, options: &Options) -> WorkerGroup {
+        let listeners = self.listeners.lock().unwrap()[rank].take().unwrap();
+        WorkerGroup::join_with_listeners(
+            self.manifest.clone(),
+            &format!("rank-{rank}"),
+            "session",
+            token,
+            None,
+            options,
+            listeners,
+        )
+        .await
+        .unwrap()
+    }
+}
+fn group(n: usize) -> Arc<TestGroup> {
+    let mut ports: Vec<_> = (0..=n)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
-    Group {
+    let manifest = Group {
         version: 1,
         id: "numerical-tests".into(),
         epoch: ports[n].local_addr().unwrap().to_string(),
@@ -19,23 +43,33 @@ fn group(n: usize) -> Group {
                 architecture: std::env::consts::ARCH.into(),
             })
             .collect(),
-    }
+    };
+    let into_async = |socket: TcpListener| {
+        socket.set_nonblocking(true).unwrap();
+        tokio::net::TcpListener::from_std(socket).unwrap()
+    };
+    let mut control = Some(into_async(ports.pop().unwrap()));
+    let listeners = ports
+        .into_iter()
+        .enumerate()
+        .map(|(rank, data)| {
+            Some(BoundListeners {
+                data: into_async(data),
+                control: if rank == 0 { control.take() } else { None },
+            })
+        })
+        .collect();
+    Arc::new(TestGroup {
+        manifest,
+        listeners: Mutex::new(listeners),
+    })
 }
-async fn context(g: Group, rank: usize, chunk: usize, overlap: bool) -> NumericalContext {
+async fn context(g: Arc<TestGroup>, rank: usize, chunk: usize, overlap: bool) -> NumericalContext {
     let options = Options {
         timeout: Duration::from_secs(20),
         ..Options::default()
     };
-    let group = WorkerGroup::join(
-        g,
-        &format!("rank-{rank}"),
-        "session",
-        &"a".repeat(64),
-        None,
-        &options,
-    )
-    .await
-    .unwrap();
+    let group = g.join(rank, &"a".repeat(64), &options).await;
     NumericalContext::new(
         group,
         100,
@@ -414,9 +448,7 @@ fn weighted_memory_admission_precision_and_layout_failures() {
 async fn metal_resident_numerical_partitions_round_trip() {
     let g = group(1);
     let opts = Options::default();
-    let worker = WorkerGroup::join(g, "rank-0", "session", &"b".repeat(64), None, &opts)
-        .await
-        .unwrap();
+    let worker = g.join(0, &"b".repeat(64), &opts).await;
     let ctx = NumericalContext::new(
         worker,
         50,
@@ -460,16 +492,7 @@ async fn zero_weight_workers_empty_inner_dimensions_and_scaled_norms() {
         let g = manifest.clone();
         tasks.push(tokio::spawn(async move {
             let options = Options::default();
-            let worker = WorkerGroup::join(
-                g,
-                &format!("rank-{rank}"),
-                "session",
-                &"c".repeat(64),
-                None,
-                &options,
-            )
-            .await
-            .unwrap();
+            let worker = g.join(rank, &"c".repeat(64), &options).await;
             let mut ctx = NumericalContext::new(
                 worker,
                 200,
@@ -588,16 +611,7 @@ async fn explicit_cancellation_and_missing_participant_deadline_abort_epoch() {
             let g = manifest.clone();
             let options = options.clone();
             async move {
-                let worker = WorkerGroup::join(
-                    g,
-                    &format!("rank-{rank}"),
-                    "session",
-                    &"d".repeat(64),
-                    None,
-                    &options,
-                )
-                .await
-                .unwrap();
+                let worker = g.join(rank, &"d".repeat(64), &options).await;
                 NumericalContext::new(
                     worker,
                     300,

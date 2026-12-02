@@ -385,9 +385,12 @@ fn run_native(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if let Some(path) = &request.working_directory {
-        command.current_dir(path);
-    }
+    command.current_dir(
+        request
+            .working_directory
+            .as_deref()
+            .unwrap_or(directory.path()),
+    );
     let memory_bytes = request.limits.memory_bytes;
     // SAFETY: this hook performs only async-signal-safe setrlimit calls in the
     // child immediately before exec. Values are copied into the closure.
@@ -407,9 +410,12 @@ fn run_native(
     }
     let mut child = command.spawn()?;
     control.set_process_group(child.id());
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&request.input)?;
-    }
+    let _group = ProcessGroup(control.clone());
+    let input = request.input.clone();
+    let stdin = child
+        .stdin
+        .take()
+        .map(|mut stdin| thread::spawn(move || stdin.write_all(&input)));
     let capture_limit = usize::try_from(request.limits.max_output_bytes)
         .map_err(|_| BackendError::Limit("output limit exceeds address space".into()))?;
     let stdout = child
@@ -441,6 +447,10 @@ fn run_native(
         thread::sleep(Duration::from_millis(5));
     }
     let status = child.wait()?;
+    control.stop_process();
+    if let Some(stdin) = stdin {
+        let _ = stdin.join();
+    }
     let (stdout, stdout_truncated) = stdout
         .join()
         .map_err(|_| BackendError::Execution("stdout capture thread panicked".into()))??;
@@ -502,6 +512,7 @@ fn require_compatible(
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ContainerArtifact {
     image: String,
     digest: String,
@@ -523,18 +534,21 @@ impl Default for ContainerBackend {
 
 impl ContainerBackend {
     pub fn new() -> Self {
-        let runtime = ["docker", "podman"].into_iter().find_map(|candidate| {
-            Command::new(candidate)
-                .arg("version")
-                .arg("--format")
-                .arg("{{.Client.Version}}")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .ok()
-                .filter(|status| status.success())
-                .map(|_| candidate.to_owned())
-        });
+        let runtime = ["docker", "podman"]
+            .into_iter()
+            .filter(|_| cfg!(target_os = "linux"))
+            .find_map(|candidate| {
+                Command::new(candidate)
+                    .arg("version")
+                    .arg("--format")
+                    .arg("{{.Server.Version}}")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .ok()
+                    .filter(|status| status.success())
+                    .map(|_| candidate.to_owned())
+            });
         Self {
             runtime,
             executions: Arc::new(ExecutionTable::default()),
@@ -542,8 +556,35 @@ impl ContainerBackend {
     }
 
     fn descriptor(artifact: &crate::Artifact) -> BackendResult<ContainerArtifact> {
-        serde_json::from_slice(&artifact.bytes)
-            .map_err(|error| BackendError::InvalidArtifact(error.to_string()))
+        if artifact.bytes.len() > 64 * 1024 {
+            return Err(BackendError::InvalidArtifact(
+                "container descriptor exceeds 64 KiB".into(),
+            ));
+        }
+        let descriptor: ContainerArtifact = serde_json::from_slice(&artifact.bytes)
+            .map_err(|error| BackendError::InvalidArtifact(error.to_string()))?;
+        if descriptor.image.is_empty()
+            || descriptor.image.len() > 1024
+            || descriptor.image.starts_with('-')
+            || descriptor.image.contains('@')
+            || !descriptor
+                .image
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._:-".contains(&b))
+            || descriptor.digest.len() != 71
+            || !descriptor.digest.starts_with("sha256:")
+            || !descriptor.digest[7..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || descriptor.command.len() > 128
+            || descriptor.command.iter().map(String::len).sum::<usize>() > 16 * 1024
+            || descriptor.command.iter().any(|c| c.contains('\0'))
+        {
+            return Err(BackendError::InvalidArtifact(
+                "invalid pinned container descriptor".into(),
+            ));
+        }
+        Ok(descriptor)
     }
 }
 
@@ -745,11 +786,66 @@ fn run_container(
         "--network",
         "none",
         "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=128",
+        "--user=65534:65534",
+        "--ipc=private",
+        "--pull=never",
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=67108864",
+        "--workdir=/tmp",
+    ]);
+    command.args([
+        "--cpus",
+        &request
+            .prepared
+            .implementation
+            .resources
+            .cpu_slots
+            .max(1)
+            .to_string(),
     ]);
     if request.limits.memory_bytes > 0 {
         command.args(["--memory", &request.limits.memory_bytes.to_string()]);
     }
+    if request.limits.memory_bytes == 0 {
+        return Err(BackendError::Limit(
+            "containers require a positive memory limit".into(),
+        ));
+    }
+    command.args(["--memory-swap", &request.limits.memory_bytes.to_string()]);
+    let container_dir = tempfile::tempdir()?;
+    let container_name = format!(
+        "mesh-{}",
+        container_dir
+            .path()
+            .file_name()
+            .expect("temporary name")
+            .to_string_lossy()
+            .trim_start_matches('.')
+    );
+    command.args(["--name", &container_name]);
+    let _container = ContainerCleanup {
+        runtime: command.get_program().to_owned(),
+        name: container_name,
+    };
     for permission in &request.filesystem {
+        if !permission.read
+            || !permission.host_path.is_absolute()
+            || !permission.guest_path.is_absolute()
+            || permission
+                .host_path
+                .to_string_lossy()
+                .contains([',', '\0', '\n'])
+            || permission
+                .guest_path
+                .to_string_lossy()
+                .contains([',', '\0', '\n'])
+        {
+            return Err(BackendError::InvalidArtifact(
+                "container mounts require absolute paths without separators".into(),
+            ));
+        }
         let mode = if permission.write { "rw" } else { "ro" };
         command.args([
             "--mount",
@@ -774,9 +870,12 @@ fn run_container(
         .process_group(0);
     let mut child = command.spawn()?;
     control.set_process_group(child.id());
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&request.input)?;
-    }
+    let _group = ProcessGroup(control.clone());
+    let input = request.input.clone();
+    let stdin = child
+        .stdin
+        .take()
+        .map(|mut stdin| thread::spawn(move || stdin.write_all(&input)));
     let capture_limit = usize::try_from(request.limits.max_output_bytes)
         .map_err(|_| BackendError::Limit("output limit exceeds address space".into()))?;
     let stdout = child
@@ -808,6 +907,10 @@ fn run_container(
         thread::sleep(Duration::from_millis(5));
     }
     let status = child.wait()?;
+    control.stop_process();
+    if let Some(stdin) = stdin {
+        let _ = stdin.join();
+    }
     let (stdout, stdout_truncated) = stdout
         .join()
         .map_err(|_| BackendError::Execution("stdout capture thread panicked".into()))??;
@@ -842,6 +945,42 @@ fn run_container(
     ))
 }
 
+struct ProcessGroup(Arc<crate::runner::Control>);
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.0.stop_process();
+    }
+}
+struct ContainerCleanup {
+    runtime: std::ffi::OsString,
+    name: String,
+}
+impl Drop for ContainerCleanup {
+    fn drop(&mut self) {
+        // Killing the CLI alone does not stop the daemon-owned container.
+        if let Ok(mut child) = Command::new(&self.runtime)
+            .args(["rm", "--force", &self.name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
 fn capture_output(mut reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let mut retained = Vec::new();
     let mut truncated = false;
@@ -862,6 +1001,74 @@ fn capture_output(mut reader: impl Read, limit: usize) -> std::io::Result<(Vec<u
 mod tests {
     use super::*;
     use crate::ResourceRequest;
+
+    #[test]
+    fn container_descriptor_rejects_runtime_option_injection_and_fake_digests() {
+        for (image, digest) in [
+            ("--privileged", format!("sha256:{}", "0".repeat(64))),
+            ("image", "sha256:fake".into()),
+            ("image@evil", format!("sha256:{}", "0".repeat(64))),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({"image":image,"digest":digest,"os":"linux","architecture":"x86_64","command":[]})).unwrap();
+            assert!(
+                ContainerBackend::descriptor(&crate::Artifact::new("oci-image-v1", bytes)).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn native_timeout_survives_a_child_that_never_reads_stdin() {
+        let backend = NativeBackend::new();
+        let implementation = WorkloadImplementation {
+            operation: "timeout".into(),
+            implementation_id: "timeout".into(),
+            backend: BackendKind::Native,
+            artifact_format: "native-executable".into(),
+            entry_point: "main".into(),
+            target_os: None,
+            target_architecture: None,
+            required_features: BTreeSet::new(),
+            resources: ResourceRequest::default(),
+            numerical_contract: crate::workloads::f32_contract("timeout"),
+        };
+        let prepared = backend
+            .prepare(PrepareRequest {
+                implementation,
+                artifact: crate::Artifact::new("native-executable", fs::read("/bin/sh").unwrap()),
+            })
+            .unwrap();
+        let id = backend
+            .execute(ExecutionRequest {
+                prepared,
+                input: vec![0; 1024 * 1024].into(),
+                arguments: vec!["-c".into(), "sleep 30".into()],
+                environment: BTreeMap::new(),
+                working_directory: None,
+                filesystem: vec![],
+                limits: crate::ExecutionLimits {
+                    memory_bytes: 0,
+                    wall_time: Duration::from_millis(100),
+                    ..Default::default()
+                },
+                determinism: Default::default(),
+            })
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            match backend.collect(id) {
+                Ok(result) => {
+                    assert_eq!(result.state, ExecutionState::Failed);
+                    assert!(result.error.unwrap().contains("wall-time"));
+                    break;
+                }
+                Err(BackendError::StillRunning) => {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
 
     #[test]
     fn identifies_supported_binary_targets() {
