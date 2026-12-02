@@ -414,10 +414,8 @@ fn run_task(
 
     for attempt in 1..=task.definition.retry.max_attempts {
         ensure!(!control.stopping(), "workflow cancellation requested");
-        let attempt_directory = tempfile::Builder::new()
-            .prefix(&format!("attempt-{attempt}-"))
-            .tempdir_in(&task_directory)?
-            .keep();
+        let attempt_directory =
+            temporary_directory(&task_directory, &format!("attempt-{attempt}-"))?.keep();
         let work = attempt_directory.join("work");
         fs::create_dir(&work)?;
         if let Some(gather) = &task.gather {
@@ -929,7 +927,7 @@ fn publish_cache(
     if final_path.exists() {
         return Ok(());
     }
-    let temporary = tempfile::tempdir_in(cache_directory)?;
+    let temporary = temporary_directory(cache_directory, ".cache-")?;
     fs::create_dir(temporary.path().join("outputs"))?;
     for (name, relative) in &task.definition.outputs {
         copy_artifact(
@@ -948,6 +946,17 @@ fn publish_cache(
         Err(_) if final_path.exists() => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+fn temporary_directory(parent: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o777));
+    }
+    Ok(builder.tempdir_in(parent)?)
 }
 
 fn verified_path(record: &ArtifactRecord, run_directory: &Path) -> Option<PathBuf> {

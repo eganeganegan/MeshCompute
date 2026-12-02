@@ -163,7 +163,13 @@ impl WorkflowRunState {
 
 pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("JSON file must have a parent")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder.tempfile_in(parent)?;
     {
         let mut writer = BufWriter::new(temporary.as_file_mut());
         serde_json::to_writer_pretty(&mut writer, value)?;
@@ -184,4 +190,25 @@ pub fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn atomic_json_respects_the_regular_file_creation_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let ordinary = directory.path().join("ordinary.json");
+        fs::File::create(&ordinary).unwrap();
+        let published = directory.path().join("published.json");
+        for value in [true, false] {
+            write_json_atomic(&published, &value).unwrap();
+            assert_eq!(
+                published.metadata().unwrap().permissions().mode(),
+                ordinary.metadata().unwrap().permissions().mode()
+            );
+        }
+    }
 }
