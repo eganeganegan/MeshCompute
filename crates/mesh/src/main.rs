@@ -4,6 +4,7 @@ mod cli;
 mod controller;
 mod enforcement;
 mod execution;
+mod file_lock;
 mod maintenance;
 mod monitor;
 mod observability;

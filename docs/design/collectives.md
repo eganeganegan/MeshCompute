@@ -43,6 +43,13 @@ Repeated messages with the same key are received FIFO. Different tags or context
 can be received concurrently without head-of-line blocking. Self messages are
 rejected; collectives handle local contributions directly.
 
+An embedding launcher can keep its chosen endpoints reserved and call
+`WorkerGroup::join_with_listeners` with `BoundListeners`. The data socket must
+match that rank's admitted address, and rank zero alone supplies a control socket
+matching the manifest. The standard join and this entry point share token, TLS,
+session, compatibility and bounded admission checks. This avoids the race between
+probing an unused port and binding it again after another connection claims it.
+
 ## Separate control and bulk planes
 
 ```mermaid

@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Explicitly release controller and maintenance ownership locks before closing their descriptors, so concurrent child creation cannot retain a stopped runtime's lock.
+- Keep numerical test sockets reserved through collective admission instead of releasing and rebinding ephemeral ports, preventing intermittent address-in-use failures.
+
 - Update vulnerable SQLite, Wasmtime, TLS, PyO3 and terminal dependency versions; minimum Rust is now 1.89. Fix native backend supervision when a child does not read stdin.
 
 - Graceful collective close keeps rank zero alive until its coordinator sends every peer close reply, preventing disconnect failures in short-lived language clients.

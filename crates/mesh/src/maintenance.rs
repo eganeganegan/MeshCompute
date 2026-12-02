@@ -5,10 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Read,
-    os::{
-        fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt},
-    },
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -119,24 +116,10 @@ fn execute(args: Vec<String>) -> Result<()> {
     println!("maintenance {command} completed");
     Ok(())
 }
-fn lock(path: &Path) -> Result<File> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    ensure!(file.metadata()?.is_file(), "lock is not a regular file");
-    // SAFETY: the descriptor is owned by file, which retains the lock until drop.
-    ensure!(
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "runtime must be stopped: {}",
-        std::io::Error::last_os_error()
-    );
-    Ok(file)
+fn lock(path: &Path) -> Result<crate::file_lock::FileLock> {
+    crate::file_lock::FileLock::acquire(path).context("runtime must be stopped")
 }
+
 fn check_database(conn: &rusqlite::Connection) -> Result<u32> {
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "SQLite integrity check failed");

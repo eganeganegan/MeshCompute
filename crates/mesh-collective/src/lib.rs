@@ -97,6 +97,14 @@ pub struct Communicator {
     group: WorkerGroup,
     context: u64,
 }
+/// Listeners reserved by an embedding launcher before distributing a manifest.
+/// Keep these sockets bound through admission to avoid a probe/rebind port race.
+pub struct BoundListeners {
+    pub data: TcpListener,
+    /// Required only for rank zero, which hosts the control service.
+    pub control: Option<TcpListener>,
+}
+
 impl WorkerGroup {
     /// Join an immutable admitted manifest. Rank zero hosts the separate control
     /// service. Every member must join before the deadline. TLS is mandatory off loopback.
@@ -107,6 +115,41 @@ impl WorkerGroup {
         token: &str,
         security: Option<Security>,
         options: &Options,
+    ) -> Result<Self> {
+        Self::join_inner(group, worker_id, session, token, security, options, None).await
+    }
+
+    /// Join using owned sockets whose local addresses must exactly match the
+    /// manifest. Authentication and admission checks are identical to `join`.
+    pub async fn join_with_listeners(
+        group: Group,
+        worker_id: &str,
+        session: &str,
+        token: &str,
+        security: Option<Security>,
+        options: &Options,
+        listeners: BoundListeners,
+    ) -> Result<Self> {
+        Self::join_inner(
+            group,
+            worker_id,
+            session,
+            token,
+            security,
+            options,
+            Some(listeners),
+        )
+        .await
+    }
+
+    async fn join_inner(
+        group: Group,
+        worker_id: &str,
+        session: &str,
+        token: &str,
+        security: Option<Security>,
+        options: &Options,
+        listeners: Option<BoundListeners>,
     ) -> Result<Self> {
         group.validate()?;
         transport::check_token(token)?;
@@ -122,9 +165,19 @@ impl WorkerGroup {
         );
         let failure = Failure::new();
         let joined=bounded(&failure,options,async {
-            let listener=TcpListener::bind(group.members[rank].data_address).await?;
+            let listeners = match listeners {
+                Some(listeners) => listeners,
+                None => BoundListeners {
+                    data: TcpListener::bind(group.members[rank].data_address).await?,
+                    control: if rank == 0 { Some(TcpListener::bind(group.control_address).await?) } else { None },
+                },
+            };
+            ensure!(listeners.data.local_addr()? == group.members[rank].data_address, "data listener does not match admitted endpoint");
+            ensure!(listeners.control.is_some() == (rank == 0), "only rank zero requires a control listener");
+            if let Some(control) = &listeners.control { ensure!(control.local_addr()? == group.control_address, "control listener does not match admitted endpoint"); }
+            let listener = listeners.data;
             let coordinator = if rank==0 {
-                let control_listener=TcpListener::bind(group.control_address).await?;
+                let control_listener=listeners.control.expect("validated rank-zero listener");
                 Some(Mutex::new(tokio::spawn(control::coordinator(control_listener,group.clone(),token.into(),security.clone(),options.timeout,failure.clone()))))
             } else { None };
             let control=Control::connect(&group,rank,token,&security,&failure).await?;

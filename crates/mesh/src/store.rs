@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
-    time::Duration,
-};
+use std::{fs, os::unix::fs::OpenOptionsExt, path::Path, time::Duration};
 
 use mesh_protocol::v1::{
     ArtifactCacheInventory, ArtifactDescriptor, ArtifactResults, AssignedTask, Attempt,
@@ -52,7 +47,7 @@ pub struct LeaseState {
 
 pub struct Store {
     conn: Connection,
-    _lock: fs::File,
+    _lock: crate::file_lock::FileLock,
     energy: Option<mesh_scheduler::EnergyScheduler>,
 }
 
@@ -64,22 +59,7 @@ impl Store {
 
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .with_context(|| format!("opening controller lock for {}", path.display()))?;
-        // SAFETY: lock owns a valid file descriptor and outlives the SQLite connection.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            bail!(
-                "locking {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            );
-        }
+        let lock = crate::file_lock::FileLock::acquire(Path::new(&lock_path))?;
 
         fs::OpenOptions::new()
             .write(true)
