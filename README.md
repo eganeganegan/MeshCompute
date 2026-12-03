@@ -145,3 +145,7 @@ copied CPU staging; accelerator compute kernels are not part of this milestone.
 ## Runtime monitoring
 
 Use `mesh monitor --help` for JSON cluster status, worker/resource inspection, queues, history, live logs, performance statistics, scheduler explanations and administration. Build `mesh` with `--features web,tui` for the lightweight dashboard (`mesh monitor web`) and Ratatui interface (`mesh monitor tui`). See [runtime monitoring](docs/design/runtime-monitoring.md) for authenticated access, metrics, optional OpenTelemetry, retention bounds and validation.
+
+## Distributed machine learning example
+
+The [optical-digits application](apps/distributed-ml/README.md) runs independent models and inference over heterogeneous workers. It also compares sample-weighted synchronous CPU training with a single-machine PyTorch baseline. See the [benchmark procedure](docs/benchmarks/distributed-ml.md).
