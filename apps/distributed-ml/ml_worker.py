@@ -68,14 +68,16 @@ def preprocess(path, output):
 
 def weights_for(dimension, width, seed):
     random = np.random.default_rng(seed)
-    pair = lambda left, right: (
-        random.standard_normal((left, right)).astype(np.float32)
-        * np.float32(math.sqrt(2 / left))
-    )
+
+    def matrix(left, right):
+        return random.standard_normal((left, right)).astype(np.float32) * np.float32(
+            math.sqrt(2 / left)
+        )
+
     return [
-        pair(dimension, width),
+        matrix(dimension, width),
         np.zeros(width, dtype=np.float32),
-        pair(width, 10),
+        matrix(width, 10),
         np.zeros(10, dtype=np.float32),
     ]
 
