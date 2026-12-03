@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Isolate local workflow attempts so retries and resumed runs cannot publish stale outputs. Stage verified inputs, resolve downstream artifacts from committed state, and carry only verified application checkpoints.
+- Reject concurrent drivers for the same local workflow run directory. On macOS and Linux, `cancel`, Ctrl-C, and SIGTERM stop active task process groups. Buffer atomic state and provenance writes to reduce filesystem overhead.
 - Explicitly release controller and maintenance ownership locks before closing their descriptors, so concurrent child creation cannot retain a stopped runtime's lock.
 - Keep numerical test sockets reserved through collective admission instead of releasing and rebinding ephemeral ports, preventing intermittent address-in-use failures.
 

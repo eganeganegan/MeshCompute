@@ -77,7 +77,7 @@ fn run() -> Result<bool> {
                 &arguments[2..]
             );
             let plan = validate_workflow(&workflow)?;
-            let state = execute(
+            let state = execute_foreground(
                 plan,
                 RunOptions {
                     run_directory,
@@ -130,6 +130,24 @@ fn run() -> Result<bool> {
         }
         Some(other) => bail!("unknown command {other:?}. See mesh-workflow --help"),
     }
+}
+
+fn execute_foreground(plan: WorkflowPlan, options: RunOptions) -> Result<WorkflowRunState> {
+    #[cfg(unix)]
+    {
+        use signal_hook::{
+            consts::signal::{SIGINT, SIGTERM},
+            flag::register,
+        };
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        register(SIGINT, Arc::clone(&cancelled)).context("registering workflow interrupt")?;
+        register(SIGTERM, Arc::clone(&cancelled)).context("registering workflow termination")?;
+        mesh_workflow::execute_with_cancellation(plan, options, &cancelled)
+    }
+    #[cfg(not(unix))]
+    execute(plan, options)
 }
 
 fn benchmark(mut arguments: Vec<String>) -> Result<bool> {

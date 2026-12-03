@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -157,17 +157,30 @@ impl WorkflowRunState {
         self.updated_at_ms = now_ms();
         fs::create_dir_all(run_directory)
             .with_context(|| format!("creating {}", run_directory.display()))?;
-        let final_path = run_directory.join(STATE_FILE);
-        let temporary = run_directory.join(format!(".{STATE_FILE}.tmp"));
-        let mut file = fs::File::create(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, &final_path)
-            .with_context(|| format!("publishing {}", final_path.display()))?;
-        Ok(())
+        write_json_atomic(&run_directory.join(STATE_FILE), self)
     }
+}
+
+pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("JSON file must have a parent")?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder.tempfile_in(parent)?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .with_context(|| format!("publishing {}", path.display()))?;
+    Ok(())
 }
 
 pub fn now_ms() -> u64 {
@@ -177,4 +190,25 @@ pub fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn atomic_json_respects_the_regular_file_creation_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let ordinary = directory.path().join("ordinary.json");
+        fs::File::create(&ordinary).unwrap();
+        let published = directory.path().join("published.json");
+        for value in [true, false] {
+            write_json_atomic(&published, &value).unwrap();
+            assert_eq!(
+                published.metadata().unwrap().permissions().mode(),
+                ordinary.metadata().unwrap().permissions().mode()
+            );
+        }
+    }
 }

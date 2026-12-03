@@ -15,6 +15,10 @@ cargo run --locked -p mesh-workflow -- cancel /tmp/mesh-docking
 
 `submit` runs in the foreground. A second process can write the durable cancellation request with `cancel`. Repeating `submit` with the same definition and run directory is a recovery operation: the engine verifies successful output hashes and does not recompute valid completed tasks. It resets interrupted, failed, blocked, cancelled, or hash-invalid tasks and schedules them from the first unsatisfied dependency.
 
+A run directory accepts one `submit` driver at a time. `inspect` and `cancel` remain available while the driver holds the lock. On macOS and Linux, `cancel`, Ctrl-C, and SIGTERM stop active task process groups. If the driver is hard-killed, an existing subprocess can survive in its previous workspace. Resubmission isolates new attempts from that workspace. Native commands run under the user's account and may repeat external effects on retry.
+
+Every attempt gets a fresh working directory. Declared inputs are restaged and verified against their recorded hashes. On successful exit the driver verifies declared outputs before committing them. Find published outputs through `tasks.<id>.outputs.<name>.path` in `mesh-workflow inspect`. Paths are relative to the run directory and can change when a task reruns. Version 1 run state and previously published output paths remain readable. Workspaces and stdout/stderr files remain on disk for diagnosis.
+
 ## Format version 1
 
 Artifact references use `workflow:NAME` or `task:TASK:OUTPUT`. Input keys and output values are relative paths inside an isolated task working directory. Commands and explicit environment values may use these templates:
@@ -26,7 +30,9 @@ Artifact references use `workflow:NAME` or `task:TASK:OUTPUT`. Input keys and ou
 
 Scatter defines one parameter dimension. `sweep` defines any number of dimensions and expands their Cartesian product. When a consumer and producer share expansion parameters, an artifact reference binds the matching producer instance. A gather collects the named output from each enabled producer instance into a separate subdirectory under `into`.
 
-Conditions compare a workflow or expanded task parameter for equality. A false condition records the task as skipped. Retry policies bound attempts, exponential backoff, retryable exit codes, and worker-launch errors. A checkpoint declares its path, format, portability, interval metadata, and optional resume command. The native task is responsible for writing a consistent checkpoint; a retry uses the resume command when the checkpoint exists.
+Conditions compare a workflow or expanded task parameter for equality. A false condition records the task as skipped. A gather omits skipped producers. A direct artifact binding to a skipped producer fails because the producer has no committed output. Retry policies bound attempts, exponential backoff, retryable exit codes, and worker-launch errors.
+
+A checkpoint declares its path, format, portability, interval metadata, and optional resume command. The application is responsible for writing a consistent checkpoint. The local driver captures the checkpoint when a command returns and copies verified bytes into the retry before running the resume command. Resubmission can reuse a recorded checkpoint from a failed or cancelled task with the same input and execution signature. A checkpoint whose record or bytes are missing or invalid triggers a fresh command. Checkpoints left in an interrupted task's workspace and legacy work-directory-relative checkpoint records are bypassed. The interval and portability fields are metadata in the local driver.
 
 The native backend clears the inherited environment except for `PATH`, declared variables, `MESH_WORKFLOW_HASH`, `MESH_TASK_ID`, `MESH_ATTEMPT`, and an optional `MESH_RANDOM_SEED`. It rejects symlinks and special files in artifacts. GPU requirements and worker labels fail closed because the local backend advertises neither.
 
@@ -59,4 +65,4 @@ cargo run --locked --release -p mesh-workflow -- benchmark --tasks 80 --width 8 
 
 The execution benchmark adds native process launch and polling, log and provenance creation, and durable state writes. It runs the binary's version command for each task in a fresh temporary directory. Record the source revision, command, JSON output, compiler, operating system, CPU, memory, filesystem, and power state.
 
-See the [Linux Mint measurements](../benchmarks/workflow-dag.md) for the measured overhead and verification details.
+Attempt setup copies inputs and hashes the staged bytes for each attempt. For data-heavy tasks, account for repeated copies and disk space for prior workspaces. See the [workflow measurements](../benchmarks/workflow-dag.md#local-attempt-recovery) for native execution and input staging costs.
