@@ -48,3 +48,5 @@ python3 apps/md-ensemble/lab.py pilot --help
 ```
 
 The reference check compares the distributed trajectory with a direct GROMACS run from the same physical setup and seed. The recovery check interrupts a real Mesh worker after a bundle is published, requires resumption on another worker, and verifies complete-frame coverage. The LAN pilot can provision an ephemeral mTLS cluster using SSH and runs the same workload with single-worker, mixed fixed, and mixed adaptive allocations.
+
+See the [native validation and LAN pilot measurements](../../docs/benchmarks/md-ensemble.md).
