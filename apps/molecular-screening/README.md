@@ -56,7 +56,7 @@ The driver inherits the standard `MESH_*` connection environment and accepts an 
 | `adaptive` | Sizes batches from recent per-worker ligand durations and fills the advertised CPU and concurrency budgets. |
 | `locality` | Sizes batches from observed pool durations and lets Mesh place jobs using artifact residency and transfer estimates. |
 
-All modes stage the receptor by one shared digest. Worker caches reuse the receptor and any recurring ligand bytes. Each ligand is a separate seeded Vina process with an explicit reserved CPU count, so changing batch size or worker order leaves its search settings and seed reproducible. Keep the same CPU count and executable version when comparing runs. This release uses the CPU Vina implementation.
+All modes stage the receptor by one shared digest. Worker caches reuse the receptor and any recurring ligand bytes. Each ligand is a separate seeded Vina process with an explicit reserved CPU count, so changing batch size or worker order leaves its search settings and seed reproducible. Keep the same CPU count, executable build, and platform for score-sensitive comparisons. In the measured pilot, distinct native builds produced different poses and affinities at the same seed. This release uses the CPU Vina implementation.
 
 ## Recover and inspect
 
@@ -77,3 +77,5 @@ python apps/molecular-screening/public_data.py redock \
 The recovery integration kills the driver after a real submission, then resumes the run containing a valid ligand and an injected invalid atom type. The validation program checks symmetry-aware, unaligned heavy-atom RMSD in the receptor coordinate frame against the crystallographic reference. Its top-pose acceptance threshold is 2 Å.
 
 Use `benchmark.py` on an existing cluster and pass `--case NAME:POLICY:POOL[:worker,worker]` for each scenario. It rotates case order across repetitions, captures wall-clock throughput and transfer counters, and checks seeds and hashes against the first case. It also records affinity deltas and per-job batch sizes. Pool caches persist across cases, so the output describes a shared-cluster steady-use pilot with cache history. For the two-host mTLS provisioning script and benchmark topology, run `python apps/molecular-screening/lan.py --help`.
+
+See the [recorded validation and throughput measurements](../../docs/benchmarks/molecular-screening.md).
