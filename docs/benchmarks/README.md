@@ -139,3 +139,7 @@ cooperative polling costs. These measure API boundaries rather than network spee
 ## Runtime monitoring
 
 Use the [monitoring comparison guide and measured report](monitoring/README.md) to compare native CPU batches before/after monitoring and with a real dashboard SSE subscriber. The harness records individual trials, source revisions, environment and process RSS without substituting synthetic telemetry.
+
+## Distributed machine learning
+
+The [optical-digits benchmark](distributed-ml.md) measures independent job placement and sample-weighted data-parallel SGD on a mixed macOS/Linux Wi-Fi network. It records CPU baselines, convergence, gradient exchange and straggler effects.

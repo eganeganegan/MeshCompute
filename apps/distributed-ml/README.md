@@ -18,7 +18,7 @@ python3 -m venv /tmp/mesh-ml
 /tmp/mesh-ml/bin/pip install /tmp/mesh-ml-wheel/meshcompute-*.whl
 ```
 
-The independent pipeline does not import the Mesh Python binding. It talks to the runtime through the native `mesh` CLI.
+The independent pipeline talks to the runtime through the native `mesh` CLI. Install the Python binding to run the synchronous experiment.
 
 ## Run the independent pipeline
 
@@ -51,4 +51,4 @@ Use `--policy static --workers LABEL_A LABEL_B` for deterministic round-robin as
 
 The validation command provisions a temporary authenticated controller, two enrolled native workers, and independent mutual-TLS rank groups for the synchronous experiments. For two hosts, use identical committed source on both, install the Python binding and worker dependencies on both, and add `--remote`, `--remote-repo`, `--remote-mesh`, `--remote-python`, `--local-ip` and `--remote-ip`. The local controller listens on an ephemeral port. The rank group uses three consecutive ports starting at `--port`. The generated report records the source revision, binary and dataset hashes, environment, training curves, model agreement, timing and logical communication volume. See the [benchmark record](../../docs/benchmarks/distributed-ml.md) for the full LAN invocation.
 
-The synchronous reference uses CPU PyTorch on every rank, a fixed example order and an explicit Mesh reduction. It implements one model and SGD optimizer. Rank processes are launched together outside the task scheduler. A group failure ends the experiment and requires launching a fresh group. GPU collectives, elastic membership, optimizer/checkpoint recovery, and cross-framework gradient exchange are outside this demo.
+The synchronous reference uses CPU PyTorch on every rank, a fixed example order and an explicit Mesh reduction. It implements one model and SGD optimizer. Rank processes are launched together outside the task scheduler. A group failure ends the experiment. A fresh fixed-membership group starts with the configured initial weights. MLX and PyTorch MPS are available for independent jobs.
