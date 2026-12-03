@@ -441,6 +441,8 @@ def main():
                     pool,
                     "--policy",
                     "static",
+                    "--attempts",
+                    "1",
                 ]
             )
             result = run(options)

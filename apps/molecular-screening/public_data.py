@@ -103,7 +103,10 @@ def prepare_fixtures(directory, actives, decoys, exhaustiveness):
             }
         ),
     )
-    atomic_bytes(directory / "redock.json", encoded({**BOX, "exhaustiveness": 32}))
+    atomic_bytes(
+        directory / "redock.json",
+        encoded({**BOX, "exhaustiveness": 32, "timeout_seconds": 600}),
+    )
     atomic_bytes(
         directory / f"{panel.name}.json",
         encoded({**BOX, "exhaustiveness": exhaustiveness, "num_modes": 5}),
