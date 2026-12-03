@@ -28,7 +28,7 @@ Redocking used the deposited imatinib conformation, the tutorial's exhaustivenes
 
 The Linux workers produced identical imatinib pose hashes. The ARM64 build emitted different coordinates and a 0.069 kcal/mol score difference at the same seed. The throughput panel is too small for a retrospective ABL1 enrichment claim.
 
-The loopback driver-kill test passed on both hosts. One imatinib job completed from its original submission. The injected bad atom type retried twice and appeared as an exhausted ligand in the final ranking. Mac preparation also converted the curated public receptor PDB and the DUD-E single-conformer SDF files with Meeko.
+The loopback driver-kill test passed on both hosts. One imatinib job completed from its original submission. The ligand with the injected bad atom type failed on both attempts and appeared as an exhausted ligand in the final ranking. Mac preparation also converted the curated public receptor PDB and the DUD-E single-conformer SDF files with Meeko.
 
 ```sh
 uname -a
