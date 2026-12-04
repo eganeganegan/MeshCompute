@@ -19,6 +19,7 @@
 | [0015. Shared client and language ABI](0015-shared-client-and-language-abi.md) | Accepted |
 | [0016. Managed remote admission and explicit trusted pools](0016-managed-security-and-trusted-pools.md) | Accepted |
 | [0017. Isolated local workflow attempts and committed outputs](0017-local-workflow-attempt-recovery.md) | Accepted |
+| [0018. Distributed molecular screening as a native application](0018-distributed-screening-application.md) | Accepted |
 | [0019. Independent molecular dynamics ensembles over native jobs](0019-independent-molecular-dynamics-ensembles.md) | Accepted |
 
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.
