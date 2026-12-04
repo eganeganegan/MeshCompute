@@ -17,6 +17,7 @@
 
 ### Added
 
+- README demo screenshots of the runtime dashboard and a completed Monte Carlo workflow.
 - Standalone optical-digits application for distributed feature extraction, hyperparameter trials, prediction and ensembling, with optional Apple MLX and PyTorch MPS trials. Add synchronous PyTorch CPU reference experiments for sample-weighted gradient accumulation, all-reduce and overlap.
 
 - Require mutual TLS and managed per-principal credentials for remote controllers, with enrolled worker identities, expiry, live revocation/rotation, role permissions and explicit controller/worker command grants. HTTPS workers require a persistent identity and private execution policy.

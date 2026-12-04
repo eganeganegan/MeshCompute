@@ -4,6 +4,16 @@ MeshCompute is a Rust project for bringing different, or heterogenous, machines 
 
 MeshCompute runs native batch commands on registered macOS and Linux workers. The controller persists its worker registry, queue, jobs, and results in SQLite. The worker also provides a local hardware inspection command.
 
+## Demo
+
+See two workers, their resource usage, and the state of each job in the [runtime dashboard](docs/design/runtime-monitoring.md#optional-interfaces).
+
+![MeshCompute dashboard with two online workers and queued, running, and completed jobs](docs/images/runtime-dashboard.png)
+
+The dashboard also shows a job execution timeline and a workflow graph. Five simulation tasks feed a summary task in the [Monte Carlo parameter sweep](examples/workflows/monte-carlo-sweep.yaml).
+
+![Job execution timeline alongside the Monte Carlo workflow graph, with five seed runs linked to one summary task](docs/images/workflow-dashboard.png)
+
 ## Run a local cluster
 
 Install Rust 1.89 or newer and a C toolchain for the bundled SQLite dependency. The Protobuf build uses a bundled compiler.
