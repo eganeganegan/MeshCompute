@@ -69,7 +69,15 @@ jobs:
           python -m pip install /tmp/mesh-wheels/*.whl
       - run: python bindings/tests/audit_archives.py /tmp/mesh-wheels
       - name: Instantiate the Julia LTS environment
-        run: julia --startup-file=no --project=bindings/julia -e 'using Pkg; Pkg.instantiate()'
+        timeout-minutes: 5
+        run: |
+          for delay in 0 5 15; do
+            sleep "$delay"
+            if julia --startup-file=no --project=bindings/julia -e 'using Pkg; Pkg.instantiate()'; then
+              exit 0
+            fi
+          done
+          exit 1
       - run: python bindings/tests/run.py --skip-build --python "$(which python)" --julia "$(which julia)"
       - name: Verify native installation and examples
         run: python bindings/tests/install_native.py --profile debug
