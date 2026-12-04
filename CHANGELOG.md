@@ -16,6 +16,7 @@
 ### Added
 
 - Standalone AutoDock Vina screening application with hashed inputs, adaptive batching, per-ligand recovery, ranked pose artifacts, and public c-Abl validation and benchmark drivers.
+- Standalone GROMACS ensemble application with independent replicas, temperature sweeps, lambda windows, checkpoint recovery, distributed dihedral analysis, and exploratory adaptive allocation.
 
 - Require mutual TLS and managed per-principal credentials for remote controllers, with enrolled worker identities, expiry, live revocation/rotation, role permissions and explicit controller/worker command grants. HTTPS workers require a persistent identity and private execution policy.
 - Bound global connections, RPC rates, artifact transfers, authoritative storage and outstanding tasks. Give every distributed task a private working directory and a worker-local duration cap. Harden local Linux container flags and cleanup; retain explicit trusted-native and single-pool data boundaries.
