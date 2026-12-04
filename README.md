@@ -118,6 +118,14 @@ workers, membership and numerical behavior, and the
 [benchmark guide](docs/benchmarks/collectives/README.md) for MPI comparisons and
 mixed ARM64/x86-64 TLS LAN verification. The [measured results](docs/benchmarks/collectives/RESULTS.md) include raw samples and validation records.
 
+## Molecular virtual screening
+
+The standalone AutoDock Vina application runs reproducible, recoverable CPU screens on macOS ARM64 and Linux x86-64 workers. See the [screening guide](apps/molecular-screening/README.md).
+
+## Ensemble molecular dynamics
+
+The standalone GROMACS application runs independent trajectories, temperature and lambda ensembles, checkpoint recovery, and distributed conformational analysis. See the [MD ensemble guide](apps/md-ensemble/README.md).
+
 ## Development
 
 ```sh

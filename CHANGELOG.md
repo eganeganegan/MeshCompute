@@ -17,6 +17,8 @@
 
 ### Added
 
+- Standalone AutoDock Vina screening application with hashed inputs, adaptive batching, per-ligand recovery, ranked pose artifacts, and public c-Abl validation and benchmark drivers.
+- Standalone GROMACS ensemble application with independent replicas, temperature sweeps, lambda windows, checkpoint recovery, distributed dihedral analysis, and exploratory adaptive allocation.
 - README demo screenshots of the runtime dashboard and a completed Monte Carlo workflow.
 - Standalone optical-digits application for distributed feature extraction, hyperparameter trials, prediction and ensembling, with optional Apple MLX and PyTorch MPS trials. Add synchronous PyTorch CPU reference experiments for sample-weighted gradient accumulation, all-reduce and overlap.
 
