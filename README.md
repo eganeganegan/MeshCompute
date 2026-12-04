@@ -4,6 +4,16 @@ MeshCompute is a Rust project for bringing different, or heterogenous, machines 
 
 MeshCompute runs native batch commands on registered macOS and Linux workers. The controller persists its worker registry, queue, jobs, and results in SQLite. The worker also provides a local hardware inspection command.
 
+## Demo
+
+See two workers, their resource usage, and the state of each job in the [runtime dashboard](docs/design/runtime-monitoring.md#optional-interfaces).
+
+![MeshCompute dashboard with two online workers and queued, running, and completed jobs](docs/images/runtime-dashboard.png)
+
+The dashboard also shows a job execution timeline and a workflow graph. Five simulation tasks feed a summary task in the [Monte Carlo parameter sweep](examples/workflows/monte-carlo-sweep.yaml).
+
+![Job execution timeline alongside the Monte Carlo workflow graph, with five seed runs linked to one summary task](docs/images/workflow-dashboard.png)
+
 ## Run a local cluster
 
 Install Rust 1.89 or newer and a C toolchain for the bundled SQLite dependency. The Protobuf build uses a bundled compiler.
@@ -153,3 +163,7 @@ copied CPU staging; accelerator compute kernels are not part of this milestone.
 ## Runtime monitoring
 
 Use `mesh monitor --help` for JSON cluster status, worker/resource inspection, queues, history, live logs, performance statistics, scheduler explanations and administration. Build `mesh` with `--features web,tui` for the lightweight dashboard (`mesh monitor web`) and Ratatui interface (`mesh monitor tui`). See [runtime monitoring](docs/design/runtime-monitoring.md) for authenticated access, metrics, optional OpenTelemetry, retention bounds and validation.
+
+## Distributed machine learning example
+
+The [optical-digits application](apps/distributed-ml/README.md) runs independent models and inference over heterogeneous workers. It also compares sample-weighted synchronous CPU training with a single-machine PyTorch baseline. See the [benchmark procedure](docs/benchmarks/distributed-ml.md).

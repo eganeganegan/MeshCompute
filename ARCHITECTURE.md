@@ -57,6 +57,8 @@ The [runtime monitoring guide](docs/design/runtime-monitoring.md) documents auth
 
 Start with independent batch tasks. Measure dispatch latency, throughput, controller contention, artifact transfer, and scheduling quality before adding complexity. The [collective subsystem](docs/design/collectives.md) provides explicit fixed-membership communication with topology domains and whole-epoch abort. Its direct peer data plane stays off controller RPC paths. Automatic controller gang reservation and distributed workload orchestration remain future integration work.
 
+The [optical-digits application](apps/distributed-ml/README.md) uses native tasks for independent ML, with artifact boundaries around preprocessing, training and inference. Its synchronous reference uses the separate collective transport and sample-count-weighted SGD over a fixed group. See [ADR 0020](docs/adr/0020-standalone-ml-and-weighted-collectives.md).
+
 See the [ADRs](docs/adr/README.md) and [benchmark plan](docs/benchmarks/README.md).
 The [scheduling design](docs/design/scheduling.md) defines policy inputs, mathematical assumptions, array bounds, and simulator metrics.
 The [performance-modeling design](docs/design/performance-modeling.md) defines versioned observations, online model fallbacks, uncertainty, exploration, and leakage-resistant evaluation.

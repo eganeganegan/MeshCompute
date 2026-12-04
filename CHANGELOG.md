@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Allow Python clients to pass raw collective descriptors without colliding with the internal request operation argument.
+
 - Isolate local workflow attempts so retries and resumed runs cannot publish stale outputs. Stage verified inputs, resolve downstream artifacts from committed state, and carry only verified application checkpoints.
 - Reject concurrent drivers for the same local workflow run directory. On macOS and Linux, `cancel`, Ctrl-C, and SIGTERM stop active task process groups. Buffer atomic state and provenance writes to reduce filesystem overhead.
 - Explicitly release controller and maintenance ownership locks before closing their descriptors, so concurrent child creation cannot retain a stopped runtime's lock.
@@ -17,6 +19,8 @@
 
 - Standalone AutoDock Vina screening application with hashed inputs, adaptive batching, per-ligand recovery, ranked pose artifacts, and public c-Abl validation and benchmark drivers.
 - Standalone GROMACS ensemble application with independent replicas, temperature sweeps, lambda windows, checkpoint recovery, distributed dihedral analysis, and exploratory adaptive allocation.
+- README demo screenshots of the runtime dashboard and a completed Monte Carlo workflow.
+- Standalone optical-digits application for distributed feature extraction, hyperparameter trials, prediction and ensembling, with optional Apple MLX and PyTorch MPS trials. Add synchronous PyTorch CPU reference experiments for sample-weighted gradient accumulation, all-reduce and overlap.
 
 - Require mutual TLS and managed per-principal credentials for remote controllers, with enrolled worker identities, expiry, live revocation/rotation, role permissions and explicit controller/worker command grants. HTTPS workers require a persistent identity and private execution policy.
 - Bound global connections, RPC rates, artifact transfers, authoritative storage and outstanding tasks. Give every distributed task a private working directory and a worker-local duration cap. Harden local Linux container flags and cleanup; retain explicit trusted-native and single-pool data boundaries.

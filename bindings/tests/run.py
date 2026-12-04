@@ -277,7 +277,7 @@ except (m.ConnectionError,TimeoutError): sys.exit(75)
                     "--project=" + str(ROOT / "bindings/julia"),
                     str(ROOT / "bindings/julia/test/group.jl"),
                 ]
-            pairs = [("c", "python"), ("cpp", "c")] + (
+            pairs = [("python", "python"), ("c", "python"), ("cpp", "c")] + (
                 [("cpp", "julia"), ("python", "julia")] if "julia" in languages else []
             )
             for left, right in pairs:
@@ -317,6 +317,8 @@ except (m.ConnectionError,TimeoutError): sys.exit(75)
                         },
                         "timeout_ms": 20000,
                     }
+                    if left == right == "python":
+                        config["raw_collective"] = True
                     path = root / f"{left}-{right}-{rank}.json"
                     path.write_text(
                         json.dumps(

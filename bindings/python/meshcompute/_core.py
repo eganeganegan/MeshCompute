@@ -1,9 +1,12 @@
 """Shared-handle transport; all RPC, workflow and numerical behavior lives in Rust."""
 
 from __future__ import annotations
+
 import asyncio
 import json
 import time
+from contextlib import suppress
+
 from . import _native
 
 API_VERSION = 1
@@ -87,23 +90,21 @@ class Handle:
         self.close()
 
     def __del__(self):
-        try:
+        with suppress(Exception):
             self.close()
-        except Exception:
-            pass
 
 
 class Request(Handle):
     """A local asynchronous operation. Timeout leaves it active; close detaches it."""
 
-    def __init__(self, owner, operation, data=b"", **fields):
+    def __init__(self, owner, opcode, data=b"", **fields):
         self._handle = 0
         self._value = None
         self._complete = False
         self._handle = _call(
             _native.start,
             owner,
-            encode({"api_version": 1, "op": operation, **fields}),
+            encode({"api_version": 1, "op": opcode, **fields}),
             bytes(data),
         )
 
@@ -150,6 +151,6 @@ class Request(Handle):
         return _call(_native.cancel, self.handle)
 
 
-def invoke(owner, operation, data=b"", **fields):
-    with Request(owner, operation, data, **fields) as request:
+def invoke(owner, opcode, data=b"", **fields):
+    with Request(owner, opcode, data, **fields) as request:
         return request.result()

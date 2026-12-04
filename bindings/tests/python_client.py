@@ -4,11 +4,12 @@ import asyncio
 import hashlib
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
+
 import meshcompute as mesh
 from meshcompute._core import Request, invoke
 
@@ -189,7 +190,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(request.result()[1], b"buffer")
         request.close()
         with self.assertRaises(mesh.ProtocolError):
-            request.handle
+            _ = request.handle
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--group":
@@ -209,6 +210,17 @@ if len(sys.argv) > 1 and sys.argv[1] == "--group":
             request.result()
     else:
         assert struct.unpack("<d", g.receive(0, 4001).data) == (42.0,)
+    if config.get("raw_collective"):
+        g.barrier()
+        reduction = g.collective(
+            {
+                "operation": "all-reduce",
+                "reduction": "sum",
+                "algorithm": "recursive-doubling",
+            },
+            [mesh.Tensor.floats([rank + 1, (rank + 1) * 2], precision="f32")],
+        )
+        assert struct.unpack("<ff", reduction[0].data) == (3.0, 6.0)
     a = g.from_local([rank * 2 + 1, rank * 2 + 2], (2, 2))
     t = a.T
     assert t.gather(numpy=False) == [1.0, 3.0, 2.0, 4.0]
