@@ -435,64 +435,82 @@ mod tests {
         );
     }
 
-    #[test]
-    fn infinite_loop_and_memory_growth_are_bounded() {
-        for (code, fuel, expected) in [
-            (
-                "(loop $forever (br $forever)) (i32.const 0)",
-                Some(10_000),
-                ExecutionState::Failed,
-            ),
-            (
-                "(loop $forever (br $forever)) (i32.const 0)",
-                None,
-                ExecutionState::Failed,
-            ),
-            (
-                "(if (result i32) (i32.eq (memory.grow (i32.const 1)) (i32.const -1)) (then (i32.const 0)) (else (i32.const 99999)))",
-                Some(100_000),
-                ExecutionState::Succeeded,
-            ),
-        ] {
-            let backend = WasmtimeBackend::new();
-            let module = wat::parse_str(format!("(module (memory (export \"memory\") 1) (func (export \"mesh_compute\") (param i32 i32 i32 i32) (result i32) {code}))")).unwrap();
-            let prepared = backend
-                .prepare(PrepareRequest {
-                    implementation: implementation(),
-                    artifact: Artifact::new("wasm-mesh-v1", module),
-                })
-                .unwrap();
-            let id = backend
-                .execute(ExecutionRequest {
-                    prepared,
-                    input: Arc::from(&b""[..]),
-                    arguments: vec![],
-                    environment: BTreeMap::new(),
-                    working_directory: None,
-                    filesystem: vec![],
-                    limits: ExecutionLimits {
-                        memory_bytes: 64 * 1024,
-                        max_output_bytes: 16,
-                        fuel,
-                        wall_time: Duration::from_millis(100),
-                    },
-                    determinism: Default::default(),
-                })
-                .unwrap();
-            let started = Instant::now();
-            loop {
-                match backend.collect(id) {
-                    Ok(result) => {
-                        assert_eq!(result.state, expected);
-                        break;
-                    }
-                    Err(BackendError::StillRunning) => {
-                        assert!(started.elapsed() < Duration::from_secs(5));
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("{error}"),
+    fn run_guest(code: &str, fuel: Option<u64>, wall_time: Duration) -> ExecutionResult {
+        let backend = WasmtimeBackend::new();
+        let module = wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1)
+                (func (export "mesh_compute") (param i32 i32 i32 i32) (result i32) {code}))"#
+        ))
+        .unwrap();
+        let prepared = backend
+            .prepare(PrepareRequest {
+                implementation: implementation(),
+                artifact: Artifact::new("wasm-mesh-v1", module),
+            })
+            .unwrap();
+        let id = backend
+            .execute(ExecutionRequest {
+                prepared,
+                input: Arc::from(&b""[..]),
+                arguments: vec![],
+                environment: BTreeMap::new(),
+                working_directory: None,
+                filesystem: vec![],
+                limits: ExecutionLimits {
+                    memory_bytes: 64 * 1024,
+                    max_output_bytes: 16,
+                    fuel,
+                    wall_time,
+                },
+                determinism: Default::default(),
+            })
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            match backend.collect(id) {
+                Ok(result) => return result,
+                Err(BackendError::StillRunning) => {
+                    assert!(started.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(5));
                 }
+                Err(error) => panic!("{error}"),
             }
         }
+    }
+
+    const INFINITE_LOOP: &str = "(loop $forever (br $forever)) (i32.const 0)";
+
+    #[test]
+    fn fuel_exhaustion_bounds_an_infinite_loop() {
+        let result = run_guest(INFINITE_LOOP, Some(10_000), Duration::from_secs(3));
+        assert_eq!(result.state, ExecutionState::Failed, "{:?}", result.error);
+        let error = result.error.expect("fuel exhaustion produces an error");
+        assert!(!error.contains("wall-time limit"), "{error}");
+    }
+
+    #[test]
+    fn wall_time_bounds_an_infinite_loop_without_fuel() {
+        let result = run_guest(INFINITE_LOOP, None, Duration::from_millis(100));
+        assert_eq!(result.state, ExecutionState::Failed, "{:?}", result.error);
+        let error = result.error.expect("wall-time expiry produces an error");
+        assert!(error.contains("wall-time limit"), "{error}");
+    }
+
+    #[test]
+    fn memory_growth_is_bounded() {
+        let result = run_guest(
+            "(if (result i32) (i32.eq (memory.grow (i32.const 1)) (i32.const -1))
+                (then (i32.const 0)) (else (i32.const 99999)))",
+            Some(100_000),
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            result.state,
+            ExecutionState::Succeeded,
+            "{:?}",
+            result.error
+        );
+        assert_eq!(result.peak_memory_bytes, Some(64 * 1024));
+        assert!(result.output.is_empty());
     }
 }
