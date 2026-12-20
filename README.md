@@ -4,6 +4,35 @@ MeshCompute is a Rust project for bringing different, or heterogenous, machines 
 
 MeshCompute runs native batch commands on registered macOS and Linux workers. The controller persists its worker registry, queue, jobs, and results in SQLite. The worker also provides a local hardware inspection command.
 
+## Try a folder of jobs
+
+From a trusted checkout on Apple Silicon or GNU/Linux x86-64 or arm64 with
+Rust 1.89+, a C toolchain, Python 3.10+ and OpenSSL, run
+
+```sh
+python3 tools/install.py --source
+export PATH="$HOME/.local/bin:$PWD/examples/personal:$PATH"
+mesh init --allow "$(command -v mesh-demo)"
+```
+
+Leave that terminal open. In a second terminal at the repository root run
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+mesh nodes
+mesh optimize --array examples/personal/inputs/*.dat -- mesh-demo '{input}'
+mesh verify --reference mac --array examples/personal/inputs/*.dat -- mesh-demo '{input}'
+mesh optimize --verified-only --array examples/personal/inputs/*.dat -- mesh-demo '{input}'
+```
+
+Expect six files containing 1, 4, 9, 16, 25 and 36 and a manifest with job IDs.
+Verification is optional and repeats work. Use side-effect-free programs.
+If a probe is missing, check PATH and --allow on the worker. If a worker drops
+out, keep optimize open for a bounded retry. For a Mac/Linux pool **start with
+the [two-machine setup](docs/personal.md)** so the controller has a LAN DNS
+name and both program paths. The guide covers pairing, sample output, removal
+and recovery.
+
 ## Demo
 
 See two workers, their resource usage, and the state of each job in the [runtime dashboard](docs/design/runtime-monitoring.md#optional-interfaces).

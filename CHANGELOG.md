@@ -5,6 +5,7 @@
 ### Added
 
 - Run file arrays with `mesh optimize` and optionally restrict placement to sampled matches from `mesh verify`. Explicit worker probes expose native program paths, policy and content hashes.
+- Install user-local binaries and pair trusted workers with `mesh init`, `mesh invite` and `mesh join`. Use `--interactive` to protect local battery and thermal headroom.
 
 ### Fixed
 

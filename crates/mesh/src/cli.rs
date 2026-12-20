@@ -22,6 +22,9 @@ use crate::{Token, authenticated, channel, controller, random, resources, rpc, w
 
 const DEFAULT_CONTROLLER: &str = "http://127.0.0.1:50051";
 const HELP: &str = "Usage:
+  mesh init [--host DNS] [--name mac] [--allow PATH] [--grant REMOTE_PATH] [--slots N] [--interactive]
+  mesh invite [--redeem REQUEST] OUTPUT
+  mesh join [TICKET REQUEST | REPLY] [--name linux] [--allow PATH] [--slots N]
   mesh optimize [--local NAME] [--dry-run] [--verified-only] [--json] --array FILE... -- PROGRAM '{input}'
   mesh verify --reference NAME [--samples N] [--tolerance ABS] [--output FILE] --array FILE... -- PROGRAM '{input}'
       Verification executes samples repeatedly. Agreement cannot establish correctness or cover unseen inputs.
@@ -51,6 +54,7 @@ const HELP: &str = "Usage:
   mesh jobs [--before JOB_ID] [--limit COUNT]
   mesh inspect JOB_ID
   mesh logs JOB_ID
+  mesh stdout JOB_ID  (reject truncated logs)
   mesh cancel JOB_ID
   mesh artifact put PATH [--kind KIND] [--compression none|rle]
   mesh artifact get DIGEST --output PATH [--compression none|rle]
@@ -75,11 +79,59 @@ pub async fn run() -> Result<()> {
         .collect::<Result<Vec<_>>>()?
         .into_iter();
 
-    match args.next().as_deref() {
-        Some(command @ ("optimize" | "verify")) => {
+    let command = args.next();
+    if matches!(
+        command.as_deref(),
+        Some(
+            "nodes"
+                | "jobs"
+                | "inspect"
+                | "logs"
+                | "stdout"
+                | "submit"
+                | "artifact"
+                | "cancel"
+                | "verify"
+                | "optimize"
+        )
+    ) && [
+        "MESH_CONTROLLER",
+        "MESH_OPERATOR_TOKEN",
+        "MESH_CA",
+        "MESH_TLS_CERT",
+        "MESH_TLS_KEY",
+    ]
+    .iter()
+    .all(|key| env::var_os(key).is_none())
+        && !args
+            .as_slice()
+            .iter()
+            .any(|s| matches!(s.as_str(), "--controller" | "--ca"))
+        && env::var_os("MESH_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".mesh")))
+            .is_some_and(|home| home.is_absolute() && home.join("pool/token").is_file())
+    {
+        use std::os::unix::process::CommandExt;
+        return Err(std::process::Command::new("python3")
+            .args(["-I", "-c", include_str!("pool.py")])
+            .arg(env::current_exe()?)
+            .arg("operator")
+            .args(command)
+            .args(args)
+            .exec()
+            .into());
+    }
+    match command.as_deref() {
+        Some(command @ ("optimize" | "verify" | "init" | "invite" | "join")) => {
+            let script = if matches!(command, "optimize" | "verify") {
+                include_str!("personal.py")
+            } else {
+                include_str!("pool.py")
+            };
             use std::os::unix::process::CommandExt;
             Err(std::process::Command::new("python3")
-                .args(["-I", "-c", include_str!("personal.py")])
+                .args(["-I", "-c", script])
                 .arg(env::current_exe()?)
                 .arg(command)
                 .args(args)

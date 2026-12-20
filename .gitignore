@@ -60,3 +60,6 @@ __pycache__/
 *.swp
 *.swo
 *~
+
+# Personal array results and local run manifests.
+mesh-results-*/
