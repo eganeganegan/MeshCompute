@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Security
+
+- Require serde_json 1.0.157 across the workspace and fuzz targets and Wasmtime 36.0.25 for the optional WebAssembly backend to address 14 RustSec advisories.
+
 ### Added
 
 - Run file arrays with `mesh optimize` and optionally restrict placement to sampled matches from `mesh verify`. Explicit worker probes expose native program paths, policy and content hashes.
