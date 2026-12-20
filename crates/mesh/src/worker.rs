@@ -70,6 +70,7 @@ struct Worker {
     registration: RegisterRequest,
     registered: bool,
     execution_policy: crate::security::ExecutionPolicy,
+    program_hashes: BTreeMap<String, String>,
     running: BTreeMap<(u64, u32), Running>,
     pending: BTreeMap<(u64, u32), ReportRequest>,
     reporting: Option<InFlightReport>,
@@ -99,6 +100,17 @@ struct Running {
     max_until: Instant,
 }
 
+fn program_digest(path: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).ok()?;
+    Some(hex::encode(hash.finalize()))
+}
+
 pub async fn start(options: Options) -> Result<()> {
     let token = Token::from_env("MESH_WORKER_TOKEN")?;
     anyhow::ensure!(
@@ -124,17 +136,51 @@ pub async fn start(options: Options) -> Result<()> {
     let benchmark = options.benchmark;
     let cgroup = options.cgroup_root.clone();
     let executables = options.executables.clone();
-    let (hardware, calibration) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let probe_policy = execution_policy.clone();
+    let (hardware, calibration, programs) = tokio::task::spawn_blocking(move || -> Result<_> {
         if let Some(root) = &cgroup {
             enforcement::validate(root).context("validating delegated cgroup root")?;
         }
         let inventory = Hardware::discover_in(&directory, &executables)
             .context("discovering worker hardware")?;
         let calibration = benchmark.then(|| mesh_hardware::calibrate(&directory));
-        Ok((inventory, calibration))
+        let mut programs = BTreeMap::new();
+        for exe in &inventory.executables {
+            let allowed = probe_policy.permits(&AssignedTask{argv: vec![exe.path.clone()],..Default::default()});
+            let digest = (allowed && executables.contains(&exe.name) && Path::new(&exe.path).is_absolute())
+                .then(|| program_digest(&exe.path)).flatten();
+            let pin = digest.as_ref().map(|hash| {
+                use sha2::{Digest,Sha256};
+                hex::encode(Sha256::digest(format!("{}:{}:{}:{}:{}",worker_id(&key),inventory.os,inventory.arch,exe.path,hash)))
+            });
+            programs.insert(exe.name.clone(),serde_json::json!({"path":exe.path,"allowed":allowed,"sha256":digest,"pin":pin,"backend":"native","version":null}));
+        }
+        Ok((inventory, calibration, programs))
     })
     .await??;
-    let caps = capabilities(&hardware, &options)?;
+    let mut caps = capabilities(&hardware, &options)?;
+    let mut inventory: serde_json::Value = serde_json::from_slice(&caps.inventory_json)?;
+    let capacity = caps.capacity.as_mut().expect("local capacity");
+    for pin in programs.values().filter_map(|entry| entry["pin"].as_str()) {
+        if !capacity.labels.iter().any(|label| label == pin) {
+            capacity.labels.push(pin.into());
+        }
+    }
+    let program_hashes = programs
+        .values()
+        .filter_map(|entry| {
+            Some((
+                entry["path"].as_str()?.to_owned(),
+                entry["sha256"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    inventory["programs"] = serde_json::to_value(programs)?;
+    caps.inventory_json = serde_json::to_vec(&inventory)?;
+    anyhow::ensure!(
+        caps.inventory_json.len() <= 65536 && resources::valid_capacity(&caps),
+        "too many probes or labels"
+    );
     let cache_path = options.cache_dir.clone();
     let cache_capacity = options.cache_capacity;
     let cache =
@@ -165,6 +211,7 @@ pub async fn start(options: Options) -> Result<()> {
         },
         registered: false,
         execution_policy,
+        program_hashes,
         running: BTreeMap::new(),
         pending: BTreeMap::new(),
         reporting: None,
@@ -508,6 +555,7 @@ impl Worker {
                     let (lease, receiver) = watch::channel(Some(deadline));
                     let execution_id = task.execution_id.clone();
                     let process = tokio::spawn(execute_assignment(
+                        self.program_hashes.get(&task.argv[0]).cloned(),
                         task,
                         receiver,
                         self.cgroup_root.clone(),
@@ -774,6 +822,7 @@ fn transfer_failure(error: &anyhow::Error) -> FailureClass {
 
 #[tracing::instrument(skip_all, fields(job_id=task.job_id, attempt=task.attempt, execution_id=%hex::encode(&task.execution_id)))]
 async fn execute_assignment(
+    expected_hash: Option<String>,
     mut task: AssignedTask,
     lease: watch::Receiver<Option<Deadline>>,
     cgroup_root: Option<PathBuf>,
@@ -783,6 +832,21 @@ async fn execute_assignment(
 ) -> ReportRequest {
     let started = Instant::now();
     let key = (task.job_id, task.attempt);
+    if let Some(expected) = expected_hash {
+        let path = task.argv[0].clone();
+        if tokio::task::spawn_blocking(move || program_digest(&path))
+            .await
+            .ok()
+            .flatten()
+            != Some(expected)
+        {
+            return failed_report(
+                key,
+                "probed executable changed; restart worker and recheck",
+                FailureClass::Integrity,
+            );
+        }
+    }
     let inputs = task.inputs.clone();
     let outputs = task.outputs.clone();
     if task.cancel_requested {

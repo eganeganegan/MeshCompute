@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""One independent job per integer file."""
+import sys
+from pathlib import Path
+
+value = int(Path(sys.argv[1]).read_text())
+print(value * value)

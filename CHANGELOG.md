@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Run file arrays with `mesh optimize` and optionally restrict placement to sampled matches from `mesh verify`. Explicit worker probes expose native program paths, policy and content hashes.
+
 ### Fixed
 
 - Allow Python clients to pass raw collective descriptors without colliding with the internal request operation argument.

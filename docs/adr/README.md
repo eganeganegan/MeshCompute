@@ -22,5 +22,6 @@
 | [0018. Distributed molecular screening as a native application](0018-distributed-screening-application.md) | Accepted |
 | [0019. Independent molecular dynamics ensembles over native jobs](0019-independent-molecular-dynamics-ensembles.md) | Accepted |
 | [0020. Standalone ML workloads and sample-weighted gradient reductions](0020-standalone-ml-and-weighted-collectives.md) | Accepted |
+| [0021. Personal arrays use pinned native jobs](0021-personal-arrays.md) | Accepted |
 
 Use increasing numbers for new records. Keep earlier decisions as history and link to their replacements when superseded.

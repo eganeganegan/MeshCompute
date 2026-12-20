@@ -22,6 +22,9 @@ use crate::{Token, authenticated, channel, controller, random, resources, rpc, w
 
 const DEFAULT_CONTROLLER: &str = "http://127.0.0.1:50051";
 const HELP: &str = "Usage:
+  mesh optimize [--local NAME] [--dry-run] [--verified-only] [--json] --array FILE... -- PROGRAM '{input}'
+  mesh verify --reference NAME [--samples N] [--tolerance ABS] [--output FILE] --array FILE... -- PROGRAM '{input}'
+      Verification executes samples repeatedly. Agreement cannot establish correctness or cover unseen inputs.
   mesh monitor --help  (runtime monitoring, JSON, administration, optional web/TUI)
   mesh controller start [--listen IP:PORT] [--db PATH] [--artifact-store PATH] [--lease-secs SECONDS]
       [--tls-cert PEM --tls-key PEM --client-ca PEM --security-policy JSON]
@@ -73,6 +76,16 @@ pub async fn run() -> Result<()> {
         .into_iter();
 
     match args.next().as_deref() {
+        Some(command @ ("optimize" | "verify")) => {
+            use std::os::unix::process::CommandExt;
+            Err(std::process::Command::new("python3")
+                .args(["-I", "-c", include_str!("personal.py")])
+                .arg(env::current_exe()?)
+                .arg(command)
+                .args(args)
+                .exec()
+                .into())
+        }
         Some("maintenance") => crate::maintenance::run(args.collect()).await,
         Some("controller") => {
             ensure!(
@@ -220,9 +233,9 @@ pub async fn run() -> Result<()> {
             println!("{HELP}");
             Ok(())
         }
-        Some(command @ ("nodes" | "submit" | "jobs" | "inspect" | "logs" | "cancel")) => {
-            operator(command, args).await
-        }
+        Some(
+            command @ ("nodes" | "submit" | "jobs" | "inspect" | "logs" | "stdout" | "cancel"),
+        ) => operator(command, args).await,
         Some(command) => bail!("unknown command {command:?}. See mesh --help"),
     }
 }
@@ -454,7 +467,7 @@ async fn worker_mode(mode: WorkerMode, mut args: std::vec::IntoIter<String>) -> 
 
 async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result<()> {
     let id = match command {
-        "inspect" | "logs" | "cancel" => Some(
+        "inspect" | "logs" | "stdout" | "cancel" => Some(
             args.next()
                 .context("missing job ID")?
                 .parse::<u64>()
@@ -660,7 +673,7 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
             }?;
             job_json(job)
         }
-        "inspect" | "logs" | "cancel" => {
+        "inspect" | "logs" | "stdout" | "cancel" => {
             options.done()?;
             let request = authenticated(
                 &token,
@@ -671,8 +684,16 @@ async fn operator(command: &str, mut args: std::vec::IntoIter<String>) -> Result
             match command {
                 "inspect" => job_json(rpc(client.get_job(request)).await?),
                 "cancel" => job_json(rpc(client.cancel(request)).await?),
-                "logs" => {
+                "logs" | "stdout" => {
                     let logs = rpc(client.logs(request)).await?;
+                    if command == "stdout" {
+                        ensure!(
+                            !logs.stdout_truncated,
+                            "incomplete stdout, use --output FILE"
+                        );
+                        std::io::stdout().lock().write_all(&logs.stdout)?;
+                        return Ok(());
+                    }
                     let mut stdout = std::io::stdout().lock();
                     stdout.write_all(&logs.stdout)?;
                     stdout.flush()?;
