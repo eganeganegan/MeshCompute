@@ -106,6 +106,38 @@ class Personal(unittest.TestCase):
         self.assertEqual(bool(p.returncode), fail, p.stderr.decode()[:1000])
         return json.loads(p.stdout) if p.stdout else p.stderr
 
+    def test_files(self):
+        files = []
+        for name, value in (("first dir", "8"), ("second dir", "9")):
+            file = self.d / name / "same name.dat"
+            file.parent.mkdir()
+            file.write_text(value)
+            files.append(file)
+        for name in self.workers:
+            self.workers[name].terminate()
+            self.workers[name].wait(timeout=8)
+            self.launch(name, 'Path("result").write_text(str(value*value))')
+        self.wait(2)
+        args = [
+            "--json",
+            "--output",
+            "result",
+            "--array",
+            *files,
+            "--",
+            "mesh-demo",
+            "{input}",
+        ]
+        self.cli("verify", *args)
+        result = self.cli("optimize", "--verified-only", *args)
+        self.assertEqual(
+            [Path(x["output"]).read_text() for x in result["items"]], ["64", "81"]
+        )
+        files[0].write_text("10")
+        self.assertIn(
+            b"mesh verify", self.cli("optimize", "--verified-only", *args, fail=True)
+        )
+
     def test_loss(self):
         # A slow second copy is intentionally killed mid-job after verification.
         self.workers["linux"].terminate()
@@ -161,6 +193,7 @@ class Personal(unittest.TestCase):
             "optimize", "--json", "--verified-only", "--tolerance", "0.001", *args
         )
         self.assertEqual(len(warm["counts"]), 1)
+        self.assertTrue(next(iter(warm["counts"])).startswith("mac@"))
         self.assertTrue(
             any(w["capabilities"]["cache"]["cache_hits"] for w in self.cli("nodes"))
         )

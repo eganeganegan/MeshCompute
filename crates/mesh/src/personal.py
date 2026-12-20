@@ -184,6 +184,7 @@ def optimize(a, workers, items, local, root, history, manifest):
     counts = collections.Counter()
     failed = 0
     first = True
+    last_status = None
     timed_out = set()
     while pending or running:
         live, skip = discover(a.cmd[0])
@@ -197,10 +198,23 @@ def optimize(a, workers, items, local, root, history, manifest):
                 pool[i] = w
         if pending and pool:
             preview, jobs = plan(pool, pending, local)
+            if first:
+                manifest["initial_plan"] = preview
             if first or manifest.get("plan") != preview:
                 manifest["plan"] = preview
-                if not a.json:
-                    print(preview, flush=True)
+                if not a.json and last_status != (
+                    preview["reason"],
+                    preview["selected"],
+                ):
+                    last_status = (preview["reason"], preview["selected"])
+                    print(preview["reason"], ", ".join(preview["selected"]), flush=True)
+                    for label in ("local", "remote", "mixed", "chosen"):
+                        value = preview[label + "_ms"]
+                        print(
+                            label,
+                            "unknown" if value is None else f"{value:.0f} ms",
+                            flush=True,
+                        )
             first = False
             if a.dry_run:
                 return True
@@ -208,7 +222,18 @@ def optimize(a, workers, items, local, root, history, manifest):
                 w = pool[i]
                 if w["active"] >= w["slots"]:
                     continue
-                job = submit(a, w, item)
+                try:
+                    job = submit(a, w, item)
+                except RuntimeError as error:
+                    if "PermissionDenied" not in str(error):
+                        raise
+                    timed_out.add(i)
+                    manifest["skipped"][w["tag"]] = (
+                        "controller denied " + w["program"]["path"]
+                    )
+                    if not a.json:
+                        print(manifest["skipped"], file=sys.stderr)
+                    break
                 item["jobs"].append(job)
                 pending.remove(item)
                 running[job] = (i, item, time.monotonic())
@@ -268,6 +293,10 @@ def optimize(a, workers, items, local, root, history, manifest):
             )
             save(root / "manifest.json", manifest)
             if not a.json:
+                if "output" not in item:
+                    print(
+                        item["path"], item.get("error", item["result"]), file=sys.stderr
+                    )
                 print(
                     f"{len(items) - len(pending) - len(running)}/{len(items)} job {jid} {item['state']}",
                     flush=True,
@@ -369,6 +398,7 @@ def verify(a, workers, items, root, report):
                 row["status"],
                 row["max_delta"],
                 row["example"],
+                row.get("error", ""),
             )
     save(root / "manifest.json", report)
     return all(r["status"] == "PASS" for r in report["checks"].values())
@@ -385,12 +415,20 @@ def main(mode, args):
         "--output", help="one relative result filename instead of stdout"
     )
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--reference", default="mac")
+    parser.add_argument(
+        "--reference", default="mac", help="reference worker name (default mac)"
+    )
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--tolerance", type=float)
     if mode == "optimize":
-        parser.add_argument("--verified-only", action="store_true")
-        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument(
+            "--verified-only",
+            action="store_true",
+            help="require a matching report, repeat reference, samples, output and tolerance flags",
+        )
+        parser.add_argument(
+            "--dry-run", action="store_true", help="read only, no jobs or uploads"
+        )
         parser.add_argument("--local", default="mac")
         parser.add_argument("--attempts", type=int, default=2)
     sep = args.index("--") if "--" in args else len(args)
@@ -407,8 +445,9 @@ def main(mode, args):
         or not 1 <= getattr(a, "attempts", 1) <= 100
     ):
         parser.error("invalid samples, tolerance or attempts")
-    if a.output and (
-        Path(a.output).name != a.output
+    if a.output is not None and (
+        not a.output
+        or Path(a.output).name != a.output
         or "," in a.output
         or a.output in ("..", "input.dat")
     ):
@@ -460,6 +499,7 @@ def main(mode, args):
         if (
             prior.get("settings") != settings
             or ref not in workers
+            or [i for i, w in workers.items() if w["name"] == a.reference] != [ref]
             or passed.get(ref) != workers[ref]["program"]
         ):
             raise ValueError("recheck with " + shlex.join(recheck))

@@ -146,14 +146,27 @@ pub async fn start(options: Options) -> Result<()> {
         let calibration = benchmark.then(|| mesh_hardware::calibrate(&directory));
         let mut programs = BTreeMap::new();
         for exe in &inventory.executables {
-            let allowed = probe_policy.permits(&AssignedTask{argv: vec![exe.path.clone()],..Default::default()});
-            let digest = (allowed && executables.contains(&exe.name) && Path::new(&exe.path).is_absolute())
-                .then(|| program_digest(&exe.path)).flatten();
-            let pin = digest.as_ref().map(|hash| {
-                use sha2::{Digest,Sha256};
-                hex::encode(Sha256::digest(format!("{}:{}:{}:{}:{}",worker_id(&key),inventory.os,inventory.arch,exe.path,hash)))
+            let allowed = probe_policy.permits(&AssignedTask {
+                argv: vec![exe.path.clone()],
+                ..Default::default()
             });
-            programs.insert(exe.name.clone(),serde_json::json!({"path":exe.path,"allowed":allowed,"sha256":digest,"pin":pin,"backend":"native","version":null}));
+            let digest =
+                (allowed && executables.contains(&exe.name) && Path::new(&exe.path).is_absolute())
+                    .then(|| program_digest(&exe.path))
+                    .flatten();
+            // Resource labels survive controller restart and apply to every acquisition.
+            let pin = digest.as_ref().map(|hash| {
+                use sha2::{Digest, Sha256};
+                let id = worker_id(&key);
+                let platform = format!("{}:{}", inventory.os, inventory.arch);
+                let identity = format!("{id}:{platform}:{}:{hash}", exe.path);
+                hex::encode(Sha256::digest(identity))
+            });
+            let program = serde_json::json!({
+                "path": exe.path, "allowed": allowed, "sha256": digest,
+                "pin": pin, "backend": "native", "version": null
+            });
+            programs.insert(exe.name.clone(), program);
         }
         Ok((inventory, calibration, programs))
     })
