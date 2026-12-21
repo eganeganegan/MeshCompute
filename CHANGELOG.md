@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Security
+
+- Require serde_json 1.0.157 across the workspace and fuzz targets and Wasmtime 36.0.25 for the optional WebAssembly backend to address 14 RustSec advisories.
+
+### Added
+
+- Run file arrays with `mesh optimize` and optionally restrict placement to sampled matches from `mesh verify`. Explicit worker probes expose native program paths, policy and content hashes.
+- Install user-local binaries and pair trusted workers with `mesh init`, `mesh invite` and `mesh join`. Use `--interactive` to protect local battery and thermal headroom.
+
 ### Fixed
 
 - Allow Python clients to pass raw collective descriptors without colliding with the internal request operation argument.
