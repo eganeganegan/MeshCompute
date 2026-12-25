@@ -1,5 +1,7 @@
 # MeshCompute
 
+*** please note that this was just a fun personal project and I don't expect to ever use this***
+
 MeshCompute is a Rust project for bringing different, or heterogenous, machines for scientific and general-purpose batch computing. Its design uses explicit platform and backend compatibility to place work on macOS and Linux across CPU architectures and accelerator vendors.
 
 MeshCompute runs native batch commands on registered macOS and Linux workers. The controller persists its worker registry, queue, jobs, and results in SQLite. The worker also provides a local hardware inspection command.
